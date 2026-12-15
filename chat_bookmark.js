@@ -2,6 +2,7 @@
 //@api 3.0
 //@version 1.5.0
 //@display-name Chat Bookmark
+//@update-url https://raw.githubusercontent.com/sae-chi/RisuAIPlugin/refs/heads/main/chat_bookmark.js
 
 // 보안 점검
 // 요청 권한: 기본은 없음. "화면 모양도 함께 저장"을 켤 때만 mainDom(리수 채팅 화면 HTML 읽기)을,
