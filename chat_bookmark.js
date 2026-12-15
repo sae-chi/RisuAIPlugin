@@ -2191,14 +2191,14 @@
 
     try {
       const part = await api.registerButton(
-        { name: 'Chat Bookmark', icon: '📌', iconType: 'html', location: 'chat', id: BUTTON_ID },
+        { name: 'Chat Bookmark', icon: '🔖', iconType: 'html', location: 'chat', id: BUTTON_ID },
         () => openUI(),
       );
       state.parts.push(part?.id || BUTTON_ID);
     } catch (e) {
       console.error(TAG, '버튼 등록 실패', e);
     }
-    const setting = await api.registerSetting('Chat Bookmark', () => openUI(), '📌', 'html', SETTING_ID);
+    const setting = await api.registerSetting('Chat Bookmark', () => openUI(), '🔖', 'html', SETTING_ID);
     state.parts.push(setting?.id || SETTING_ID);
 
     await api.onUnload(async () => {
