@@ -27,6 +27,7 @@
   const INDEX_KEY = 'chat-bookmark:index:v1';
   const SETTINGS_KEY = 'chat-bookmark:settings:v1';
   const CLIP_PREFIX = 'chat-bookmark:clip:';
+  const TRANS_PREFIX = 'chat-bookmark:trans:';
   const HTML_PREFIX = 'chat-bookmark:html:';
   const CSS_PREFIX = 'chat-bookmark:css:';
   const IMG_PREFIX = 'chat-bookmark:img:';
@@ -47,6 +48,7 @@
     index: { schema: SCHEMA, folders: [], clips: {} },
     settings: { theme: 'auto', captureHtml: false },
     bodies: new Map(),          // clipId → 본문
+    translations: new Map(),    // clipId → 저장된 번역본
     bodiesLoaded: false,
     folder: ROOT_ALL,
     collapsed: new Set(),
@@ -57,10 +59,10 @@
     selectMode: false,
     selected: new Set(),
     detailId: null,
-    detailEdit: false,
+    detailEdit: null,           // null | 'text' | 'trans'
     detailEnter: false,         // 상세 창을 막 연 경우에만 등장 애니메이션
     sheetOpen: false,           // 모바일 상세 보기의 폴더·태그·메모 바텀시트
-    detailView: 'html',         // 화면 HTML이 있는 스크랩을 볼 때: html | text
+    detailView: 'auto',         // auto | html | trans | text
     chatHidden: false,          // 넓은 화면: 채팅 패널 접기
     mobilePanel: 'none',        // 좁은 화면: none | side | chat
     picker: null,               // { charName, chatName, chaId, chatKey, items, selected, showUser, folderId, tags } | { loading } | { error }
@@ -100,6 +102,7 @@
     bookmark: '<path d="m19 21-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/>',
     note: '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M8 13h8M8 17h5"/>',
     user: '<circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/>',
+    languages: '<path d="m5 8 6 6"/><path d="m4 14 6-6 2-3"/><path d="M2 5h12"/><path d="M7 2h1"/><path d="m22 22-5-10-5 10"/><path d="M14 18h6"/>',
   };
   const icon = (name, size = 16) => `<svg class="ic" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name] || ''}</svg>`;
 
@@ -149,6 +152,17 @@
       .trim();
     return t.length > n ? t.slice(0, n) + '…' : t;
   };
+
+  // 현재 채팅 패널 표시 전용: <Thoughts> 태그 내부 내용을 화면에서만 가린다 (저장 데이터는 건드리지 않음)
+  const THOUGHTS_TAG_RE = /<Thoughts\b[^>]*>[\s\S]*?<\/Thoughts\s*>/gi;
+  const THOUGHTS_DETAILS_RE = /<details>\s*<summary>[^<]*(?:thoughts?|생각|사고|思考|cot)[^<]*<\/summary>[\s\S]*?<\/details>/gi;
+  function stripThoughtsForPickerDisplay(text, originalText = '', isTranslated = false) {
+    let out = String(text || '').replace(THOUGHTS_TAG_RE, ' ');
+    if (isTranslated && /<Thoughts\b[^>]*>[\s\S]*?<\/Thoughts\s*>/i.test(String(originalText || ''))) {
+      out = out.replace(THOUGHTS_DETAILS_RE, ' ');
+    }
+    return out;
+  }
 
   const fmtDate = (ms, withTime = true) => {
     if (!ms) return '';
@@ -282,8 +296,16 @@
   async function loadBodies() {
     if (state.bodiesLoaded) return;
     const ids = Object.keys(state.index.clips).filter((id) => !state.bodies.has(id));
-    const results = await Promise.all(ids.map((id) => api.pluginStorage.getItem(CLIP_PREFIX + id).catch(() => null)));
+    const transIds = Object.keys(state.index.clips).filter((id) => state.index.clips[id]?.hasTrans && !state.translations.has(id));
+    const [results, transResults] = await Promise.all([
+      Promise.all(ids.map((id) => api.pluginStorage.getItem(CLIP_PREFIX + id).catch(() => null))),
+      Promise.all(transIds.map((id) => api.pluginStorage.getItem(TRANS_PREFIX + id).catch(() => null))),
+    ]);
     ids.forEach((id, i) => state.bodies.set(id, typeof results[i] === 'string' ? results[i] : ''));
+    transIds.forEach((id, i) => {
+      const val = typeof transResults[i] === 'string' ? transResults[i] : '';
+      if (val) state.translations.set(id, val);
+    });
     state.bodiesLoaded = true;
   }
 
@@ -291,6 +313,8 @@
   const saveSettings = () => enqueue(() => api.pluginStorage.setItem(SETTINGS_KEY, JSON.stringify(state.settings)));
   const saveBody = (id, text) => enqueue(() => api.pluginStorage.setItem(CLIP_PREFIX + id, text));
   const removeBody = (id) => enqueue(() => api.pluginStorage.removeItem(CLIP_PREFIX + id));
+  const saveTrans = (id, text) => enqueue(() => api.pluginStorage.setItem(TRANS_PREFIX + id, text));
+  const removeTrans = (id) => enqueue(() => api.pluginStorage.removeItem(TRANS_PREFIX + id));
 
   // ───────────────────────── 폴더 ─────────────────────────
   const folderById = (id) => state.index.folders.find((f) => f.id === id) || null;
@@ -434,7 +458,7 @@
     }
     const q = state.search.trim().toLowerCase();
     if (q) {
-      list = list.filter((c) => [c.title, c.memo, c.source?.charName, c.source?.chatName, state.bodies.get(c.id)]
+      list = list.filter((c) => [c.title, c.memo, c.source?.charName, c.source?.chatName, state.bodies.get(c.id), state.translations.get(c.id)]
         .some((v) => String(v || '').toLowerCase().includes(q)));
     }
     const sorters = {
@@ -449,6 +473,277 @@
   function folderCount(id) {
     const ids = descendantIds(id);
     return Object.values(state.index.clips).filter((c) => ids.has(c.folderId)).length;
+  }
+
+  // ───────────────────────── 번역 캐시 조회 ─────────────────────────
+  function stripHtmlAndMarkdownForMatch(text, stripThoughts = true) {
+    let s = String(text ?? '');
+    s = s.replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, ' ');
+    s = s.replace(/<risu-style\b[^>]*>[\s\S]*?<\/risu-style>/gi, ' ');
+    s = s.replace(/<style-data\b[^>]*>(?:<\/style-data>)?/gi, ' ');
+    if (stripThoughts) {
+      s = s.replace(/<Thoughts>[\s\S]*?<\/Thoughts>/gi, ' ');
+      s = s.replace(/<Thought>[\s\S]*?<\/Thought>/gi, ' ');
+      s = s.replace(/<details>\s*<summary>[^<]*<\/summary>[\s\S]*?<\/details>/gi, ' ');
+    }
+    s = s.replace(/<tool_call>[\s\S]*?<\/tool_call>/gi, ' ');
+    s = s.replace(/<[^>]+>/g, ' ');
+    s = s
+      .replace(/&amp;/gi, '&')
+      .replace(/&lt;/gi, '<')
+      .replace(/&gt;/gi, '>')
+      .replace(/&quot;/gi, '"')
+      .replace(/&#0*39;|&apos;|&#x0*27;/gi, "'")
+      .replace(/&nbsp;/gi, ' ');
+    s = s.replace(/[*_~`#>|\\]+/g, ' ');
+    return s.replace(/\s+/g, ' ').trim().toLowerCase();
+  }
+
+  function extractPlainTextRuns(text, maxRunLength = 0) {
+    const stripped = String(text ?? '')
+      .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, '\n')
+      .replace(/<Thoughts>[\s\S]*?<\/Thoughts>/gi, '\n')
+      .replace(/<Thought>[\s\S]*?<\/Thought>/gi, '\n')
+      .replace(/<tool_call>[\s\S]*?<\/tool_call>/gi, '\n')
+      .replace(/\{\{[\s\S]*?\}\}/g, '\n')
+      .replace(/<[^>]+>/g, '\n');
+
+    const collectRuns = (source, splitRe) => source
+      .split(splitRe)
+      .map((part) => part.trim())
+      .filter(Boolean);
+
+    const strictRuns = collectRuns(stripped, /[\r\n*_~`#[\]>\\|&<>"'“”‘’]+/);
+    let runs = strictRuns;
+    if (!runs.some((run) => run.length >= 12)) {
+      const looseRuns = collectRuns(stripped, /[\r\n*_~`#[\]>\\|&<>]+/);
+      runs = [...strictRuns, ...looseRuns];
+    }
+    if (!runs.length) {
+      runs = collectRuns(String(text ?? '').replace(/<[^>]+>/g, '\n'), /[\r\n*_~`#[\]>\\|&<>"'“”‘’]+/);
+    }
+
+    const unique = [];
+    const seen = new Set();
+    for (const run of runs) {
+      const clipped = maxRunLength > 0 && run.length > maxRunLength ? run.slice(0, maxRunLength).trim() : run;
+      if (!clipped || seen.has(clipped)) continue;
+      seen.add(clipped);
+      unique.push(clipped);
+    }
+    return unique;
+  }
+
+  function extractCacheSearchAnchors(text, maxCount = 3, maxRunLength = 64) {
+    const unique = extractPlainTextRuns(text, maxRunLength);
+    const preferred = unique.filter((r) => r.length >= 16).sort((a, b) => b.length - a.length);
+    const medium = unique.filter((r) => r.length >= 8 && r.length < 16).sort((a, b) => b.length - a.length);
+    const tiny = unique.filter((r) => r.length >= 4 && r.length < 8).sort((a, b) => b.length - a.length);
+    const ordered = [...preferred, ...medium, ...tiny];
+
+    const picked = [];
+    for (const candidate of ordered) {
+      if (picked.some((existing) => existing.includes(candidate) || candidate.includes(existing))) continue;
+      picked.push(candidate);
+      if (picked.length >= maxCount) break;
+    }
+    if (!picked.length && unique.length) {
+      picked.push(unique.slice().sort((a, b) => b.length - a.length)[0]);
+    }
+    return picked;
+  }
+
+  function scoreTranslationCacheCandidate(baseText, candidateKey) {
+    if (typeof candidateKey !== 'string' || !candidateKey) return 0;
+    const msgFull = stripHtmlAndMarkdownForMatch(baseText, false);
+    const keyFull = stripHtmlAndMarkdownForMatch(candidateKey, false);
+    if (msgFull && msgFull === keyFull) return 1000;
+
+    const msgBody = stripHtmlAndMarkdownForMatch(baseText, true);
+    const keyBody = stripHtmlAndMarkdownForMatch(candidateKey, true);
+    if (msgBody && msgBody === keyBody) return 950;
+
+    const a = msgBody || msgFull;
+    const b = keyBody || keyFull;
+    if (!a || !b) return 0;
+
+    const ratio = Math.min(a.length, b.length) / Math.max(a.length, b.length);
+    if (b.includes(a) && (a.length >= 12 || ratio >= 0.65) && ratio >= 0.35) {
+      return 700 + Math.round(ratio * 200);
+    }
+    if (a.includes(b) && (b.length >= 20 || ratio >= 0.65) && ratio >= 0.2) {
+      return 650 + Math.round(ratio * 200);
+    }
+
+    const runs = extractCacheSearchAnchors(baseText, 12, 0)
+      .map((r) => r.replace(/\s+/g, ' ').trim().toLowerCase())
+      .filter((r) => r.length >= 8);
+    if (!runs.length) return 0;
+
+    let totalChars = 0;
+    let matchedChars = 0;
+    for (const run of runs) {
+      totalChars += run.length;
+      if (b.includes(run)) matchedChars += run.length;
+    }
+    const msgCoverage = totalChars > 0 ? matchedChars / totalChars : 0;
+    const keyCoverage = Math.min(1, matchedChars / b.length);
+
+    if ((matchedChars >= 24 || matchedChars === totalChars) && msgCoverage >= 0.65 && keyCoverage >= 0.35 && b.length <= Math.max(a.length * 2.5 + 200, 260)) {
+      return 400 + Math.round(msgCoverage * 200) + Math.round(ratio * 100);
+    }
+    if (matchedChars >= 32 && keyCoverage >= 0.55 && a.length >= b.length * 0.5) {
+      return 400 + Math.round(keyCoverage * 200) + Math.round(ratio * 100);
+    }
+    return 0;
+  }
+
+  async function lookupPickerItemTranslation(it) {
+    const rawText = String(it?.text ?? '');
+    if (!rawText.trim()) return { found: false, text: null };
+
+    const exactCandidates = [];
+    const addCandidate = (value) => {
+      if (typeof value !== 'string' || !value) return;
+      if (!exactCandidates.includes(value)) exactCandidates.push(value);
+    };
+
+    const isFirst = it.index === -1;
+    let baseText = rawText;
+    if ((isFirst || baseText.includes('{{')) && typeof api.parseRisuChat === 'function') {
+      try {
+        const chatRole = isFirst ? 'assistant' : (it.role === 'user' ? 'user' : 'char');
+        const parsed = await api.parseRisuChat(baseText, {
+          messageIndex: isFirst ? -1 : it.index,
+          role: chatRole,
+          cbsConditions: { firstmsg: isFirst, chatRole },
+          runVar: false,
+          rmVar: true,
+          processRegex: false,
+        });
+        if (typeof parsed === 'string' && parsed) {
+          baseText = parsed;
+          addCandidate(parsed);
+        }
+      } catch (e) {
+        console.warn(TAG, '메시지 CBS 해석 건너뜀:', e);
+      }
+    }
+
+    addCandidate(rawText);
+    addCandidate(baseText.trim());
+    addCandidate(rawText.trim());
+
+    const hasGet = typeof api.getTranslationCache === 'function';
+    const hasSearch = typeof api.searchTranslationCache === 'function';
+    if (!hasGet && !hasSearch) {
+      throw new Error('번역 캐시 API를 지원하지 않는 RisuAI 버전입니다.');
+    }
+
+    let apiWorked = false;
+    let lastError = null;
+
+    if (hasGet) {
+      for (const key of exactCandidates) {
+        try {
+          const cached = await api.getTranslationCache(key);
+          apiWorked = true;
+          if (typeof cached === 'string' && cached.trim().length > 0) {
+            return { found: true, text: cached };
+          }
+        } catch (e) {
+          console.warn(TAG, 'getTranslationCache 오류:', e);
+          lastError = e;
+          break;
+        }
+      }
+    }
+
+    if (hasSearch) {
+      const anchors = extractCacheSearchAnchors(baseText, 3);
+      const baseLen = stripHtmlAndMarkdownForMatch(baseText, true).length || baseText.length;
+      for (const anchor of anchors) {
+        let results;
+        try {
+          results = await api.searchTranslationCache(anchor);
+          apiWorked = true;
+        } catch (e) {
+          console.warn(TAG, 'searchTranslationCache 오류:', e);
+          lastError = e;
+          break;
+        }
+        if (!Array.isArray(results) || !results.length) continue;
+        let best = null;
+        for (const item of results) {
+          if (!item || typeof item.value !== 'string' || !item.value.trim()) continue;
+          const score = scoreTranslationCacheCandidate(baseText, item.key);
+          if (score <= 0) continue;
+          const diff = Math.abs((stripHtmlAndMarkdownForMatch(item.key, true).length || item.key.length) - baseLen);
+          if (!best || score > best.score || (score === best.score && diff < best.diff)) {
+            best = { value: item.value, score, diff };
+          }
+        }
+        if (best) return { found: true, text: best.value };
+      }
+    }
+
+    if (!apiWorked && lastError) {
+      throw new Error('번역 캐시 조회 실패: ' + (lastError?.message || String(lastError)));
+    }
+    return { found: false, text: null };
+  }
+
+  function getPickerTransState(p, key) {
+    if (!p?.transMap) return { status: 'idle', text: null, showingTranslated: false };
+    let st = p.transMap.get(key);
+    if (!st) {
+      st = { status: 'idle', text: null, showingTranslated: false };
+      p.transMap.set(key, st);
+    }
+    return st;
+  }
+
+  function describePickerTransBtn(st) {
+    if (st.status === 'loading') return { label: '조회 중', disabled: true, title: '번역 캐시를 조회하는 중입니다.' };
+    if (st.status === 'missing') return { label: '캐시 없음', disabled: true, title: '저장된 번역 캐시가 없습니다.' };
+    if (st.showingTranslated) return { label: '원문', disabled: false, title: '원문으로 전환' };
+    return { label: '번역', disabled: false, title: '번역 캐시로 전환' };
+  }
+
+  async function togglePickerItemTranslation(key) {
+    const p = state.picker;
+    if (!p?.items) return;
+    const it = p.items.find((x) => x.key === key);
+    if (!it) return;
+    const st = getPickerTransState(p, key);
+    if (st.status === 'loading' || st.status === 'missing') return;
+    if (st.status === 'found') {
+      st.showingTranslated = !st.showingTranslated;
+      render();
+      return;
+    }
+    st.status = 'loading';
+    render();
+    try {
+      const res = await lookupPickerItemTranslation(it);
+      if (state.picker !== p) return;
+      if (res.found) {
+        st.status = 'found';
+        st.text = res.text;
+        st.showingTranslated = true;
+      } else {
+        st.status = 'missing';
+        st.text = null;
+        st.showingTranslated = false;
+      }
+    } catch (e) {
+      console.error(TAG, '번역 캐시 조회 실패', e);
+      if (state.picker !== p) return;
+      st.status = 'error';
+      st.showingTranslated = false;
+      toast(e?.message || '번역 캐시 조회에 실패했습니다.', 'error');
+    }
+    render();
   }
 
   // ───────────────────────── 현재 채팅 읽기 ─────────────────────────
@@ -510,6 +805,7 @@
       state.picker = {
         ...data,
         selected: sameChat ? new Set([...prev.selected].filter((k) => data.items.some((it) => it.key === k))) : new Set(),
+        transMap: new Map(),
         showUser: prev ? prev.showUser : false,
         folderId: prev ? realFolder(prev.folderId) : realFolder(state.folder),
         tags: prev ? prev.tags : '',
@@ -525,25 +821,50 @@
     if (!p?.selected?.size || p.saving) return p?.saving ? undefined : toast('저장할 메시지를 골라 주세요.', 'error');
     const tags = parseTags(p.tags);
     const chosen = p.items.filter((it) => p.selected.has(it.key));
+    const folderId = p.folderId || null;
+    const { charName, chaId, chatName, chatKey } = p;
     let cap = null;
-    if (state.settings.captureHtml) {
-      p.saving = true;
-      render();
-      try {
-        cap = await captureScreen(p, chosen);
-      } catch (e) {
-        console.error(TAG, '화면 저장 실패', e);
-        cap = { map: new Map(), failed: '화면을 가져오지 못해 원문만 저장했습니다.' };
-      } finally {
-        p.saving = false;
+    const transByKey = new Map();
+    p.saving = true;
+    render();
+    try {
+      if (state.settings.captureHtml) {
+        try {
+          cap = await captureScreen(p, chosen);
+        } catch (e) {
+          console.error(TAG, '화면 저장 실패', e);
+          cap = { map: new Map(), failed: '화면을 가져오지 못해 원문만 저장했습니다.' };
+        }
+        const allImages = new Map();
+        for (const v of cap.map.values()) for (const [k, u] of v.images) allImages.set(k, u);
+        storeAssets(cap.cssKey, cap.css, allImages);
       }
-      const allImages = new Map();
-      for (const v of cap.map.values()) for (const [k, u] of v.images) allImages.set(k, u);
-      storeAssets(cap.cssKey, cap.css, allImages);
+      for (const it of chosen) {
+        const cachedState = p.transMap?.get(it.key);
+        if (cachedState?.status === 'found' && cachedState.text) {
+          transByKey.set(it.key, cachedState.text);
+          continue;
+        }
+        if (cachedState?.status === 'missing') continue;
+        try {
+          const res = await lookupPickerItemTranslation(it);
+          if (res.found && res.text) {
+            transByKey.set(it.key, res.text);
+            if (p.transMap) p.transMap.set(it.key, { status: 'found', text: res.text, showingTranslated: cachedState?.showingTranslated || false });
+          } else if (p.transMap && (!cachedState || cachedState.status === 'idle')) {
+            p.transMap.set(it.key, { status: 'missing', text: null, showingTranslated: false });
+          }
+        } catch (e) {
+          console.warn(TAG, '번역 캐시 저장 건너뜀:', e);
+        }
+      }
+    } finally {
+      p.saving = false;
     }
     const now = Date.now();
     let n = 0;
     let withHtml = 0;
+    let withTrans = 0;
     for (const it of chosen) {
       const id = makeId();
       state.index.clips[id] = {
@@ -551,14 +872,14 @@
         title: '',
         role: it.role,
         savedAt: now + n,
-        folderId: p.folderId || null,
+        folderId,
         tags: [...tags],
         memo: '',
         source: {
-          charName: p.charName,
-          chaId: p.chaId,
-          chatName: p.chatName,
-          chatKey: p.chatKey,
+          charName,
+          chaId,
+          chatName,
+          chatKey,
           messageKey: it.key,
           messageIndex: it.index,
           messageTime: it.time,
@@ -566,6 +887,13 @@
       };
       state.bodies.set(id, it.text);
       saveBody(id, it.text);
+      const transText = transByKey.get(it.key);
+      if (typeof transText === 'string' && transText.trim()) {
+        state.index.clips[id].hasTrans = true;
+        state.translations.set(id, transText);
+        saveTrans(id, transText);
+        withTrans++;
+      }
       const captured = cap?.map.get(it.index);
       if (captured) {
         const clip = state.index.clips[id];
@@ -580,9 +908,12 @@
     }
     await saveIndex();
     p.selected.clear();
-    if (cap?.failed) toast(`${n}개를 스크랩했습니다. ${cap.failed}`, 'error');
-    else if (cap && withHtml < n) toast(`${n}개 스크랩 · 화면 저장 ${withHtml}개 (나머지는 화면에 없어 원문만)`, 'success');
-    else toast(`${n}개를 스크랩했습니다.${cap ? ' (화면 포함)' : ''}`, 'success');
+    const extras = [];
+    if (cap && !cap.failed) extras.push(withHtml < n ? `화면 ${withHtml}개` : '화면 포함');
+    if (withTrans) extras.push(`번역 ${withTrans}개`);
+    const suffix = extras.length ? ` (${extras.join(' · ')})` : '';
+    if (cap?.failed) toast(`${n}개를 스크랩했습니다.${withTrans ? ` (번역 ${withTrans}개)` : ''} ${cap.failed}`, 'error');
+    else toast(`${n}개를 스크랩했습니다.${suffix}`, 'success');
     render();
   }
 
@@ -1126,6 +1457,10 @@
         cssKeys.push(c.cssKey);
         imgKeys.push(...(c.imgKeys || []));
       }
+      if (c?.hasTrans || state.translations.has(id)) {
+        removeTrans(id);
+        state.translations.delete(id);
+      }
       delete state.index.clips[id];
       state.bodies.delete(id);
       state.selected.delete(id);
@@ -1151,6 +1486,8 @@
     };
     for (const c of Object.values(state.index.clips)) {
       const item = { ...c, text: state.bodies.get(c.id) || '' };
+      const trans = c.hasTrans ? (state.translations.get(c.id) || '') : '';
+      if (trans) item.translation = trans;
       if (c.hasHtml) item.html = await loadHtml(c.id);
       if (c.cssKey && !(c.cssKey in data.css)) data.css[c.cssKey] = await loadCss(c.cssKey);
       for (const k of c.imgKeys || []) if (!(k in data.images)) data.images[k] = await loadImg(k);
@@ -1187,7 +1524,7 @@
       for (const c of data.clips) {
         if (!c?.id || typeof c.text !== 'string') continue;
         if (state.index.clips[c.id]) { skipped++; continue; }
-        const { text, html, ...meta } = c;
+        const { text, html, translation, ...meta } = c;
         state.index.clips[c.id] = {
           id: String(c.id),
           title: String(meta.title || ''),
@@ -1200,6 +1537,11 @@
         };
         state.bodies.set(c.id, text);
         saveBody(c.id, text);
+        if (typeof translation === 'string' && translation.trim()) {
+          state.index.clips[c.id].hasTrans = true;
+          state.translations.set(c.id, translation);
+          saveTrans(c.id, translation);
+        }
         if (typeof html === 'string' && html.trim()) {
           // 다른 사람이 준 파일일 수 있으므로 저장 전에 다시 정리한다 (이미지도 다시 해시해서 중복 제거)
           const cleaned = await cleanCaptured(html, memo, extImages);
@@ -1301,7 +1643,8 @@
 
   // ───────────────────────── 렌더링: 스크랩북 ─────────────────────────
   function renderClipCard(c) {
-    const text = state.bodies.get(c.id) || '';
+    const trans = c.hasTrans ? (state.translations.get(c.id) || '') : '';
+    const text = trans.trim() ? trans : (state.bodies.get(c.id) || '');
     const sel = state.selected.has(c.id);
     const s = c.source || {};
     const folder = c.folderId && folderById(c.folderId) ? folderById(c.folderId).name : '';
@@ -1312,6 +1655,7 @@
           <span class="ellipsis">${esc(s.charName || '알 수 없음')}</span>
           ${c.role === 'user' ? `<span class="role-user">${icon('user', 11)}유저</span>` : ''}
           ${c.hasHtml ? `<span class="html-mark" title="화면 모양 저장됨">${icon('monitor', 12)}</span>` : ''}
+          ${trans.trim() ? `<span class="trans-mark" title="번역본 저장됨">${icon('languages', 12)}</span>` : ''}
           <span class="sep"></span>
           <span class="nowrap">${fmtDate(s.messageTime || c.savedAt, false)}</span>
         </div>
@@ -1410,16 +1754,21 @@
           ${items.length ? items.map((it) => {
             const on = p.selected.has(it.key);
             const was = saved.has(it.key);
+            const tState = getPickerTransState(p, it.key);
+            const tBtn = describePickerTransBtn(tState);
+            const shownText = tState.showingTranslated && typeof tState.text === 'string' ? tState.text : it.text;
+            const pickerPreview = preview(stripThoughtsForPickerDisplay(shownText, it.text, tState.showingTranslated), 360);
             return `
-              <div class="msg${on ? ' selected' : ''}" data-act="p-toggle" data-key="${esc(it.key)}">
+              <div class="msg${on ? ' selected' : ''}${tState.showingTranslated ? ' translated' : ''}" data-act="p-toggle" data-key="${esc(it.key)}">
                 <div class="msg-head">
                   <span class="checkbox${on ? ' on' : ''}">${on ? icon('check', 12) : ''}</span>
                   <span class="msg-who ${it.role}">${it.role === 'user' ? '유저' : 'AI'}</span>
                   <span class="muted small">${esc(it.label)}${it.time ? ' · ' + fmtDate(it.time) : ''}</span>
                   <span class="grow"></span>
+                  <button class="picker-trans-btn${tState.showingTranslated ? ' active' : ''}" type="button" data-act="p-trans" data-key="${esc(it.key)}" aria-pressed="${tState.showingTranslated}" title="${esc(tBtn.title)}"${tBtn.disabled ? ' disabled' : ''}>${esc(tBtn.label)}</button>
                   ${was ? `<span class="saved-mark" title="이미 스크랩함">${icon('bookmark', 13)}</span>` : ''}
                 </div>
-                <div class="msg-body">${esc(preview(it.text, 360))}</div>
+                <div class="msg-body">${pickerPreview ? esc(pickerPreview) : '<span class="muted">(내용 없음)</span>'}</div>
               </div>`;
           }).join('') : '<div class="empty"><p>표시할 메시지가 없습니다.</p></div>'}
         </div>
@@ -1442,16 +1791,32 @@
   }
 
   // ───────────────────────── 렌더링: 상세 보기 ─────────────────────────
+  function resolveDetailView(c) {
+    if (!c) return 'text';
+    const hasTrans = Boolean(c.hasTrans && (state.translations.get(c.id) || '').trim());
+    if (state.detailView === 'html') return c.hasHtml ? 'html' : hasTrans ? 'trans' : 'text';
+    if (state.detailView === 'trans') return hasTrans ? 'trans' : c.hasHtml ? 'html' : 'text';
+    if (state.detailView === 'text') return 'text';
+    return c.hasHtml ? 'html' : hasTrans ? 'trans' : 'text';
+  }
+
   function renderDetail() {
     const c = state.index.clips[state.detailId];
     if (!c) return '';
     const text = state.bodies.get(c.id) || '';
+    const trans = c.hasTrans ? (state.translations.get(c.id) || '') : '';
+    const hasTrans = Boolean(trans.trim());
     const s = c.source || {};
     const list = filteredClips();
     const pos = list.findIndex((x) => x.id === c.id);
     const enter = state.detailEnter;
     state.detailEnter = false;
-    const showHtml = c.hasHtml && state.detailView === 'html' && !state.detailEdit;
+    const view = resolveDetailView(c);
+    const showHtml = !state.detailEdit && view === 'html';
+    const showTrans = !state.detailEdit && view === 'trans';
+    const editingText = state.detailEdit === 'text';
+    const editingTrans = state.detailEdit === 'trans';
+    const copyTitle = editingTrans || showTrans ? '번역 복사' : '본문 복사';
     const metaBits = [
       s.charName ? `<b>${esc(s.charName)}</b>` : '',
       s.chatName ? esc(s.chatName) : '',
@@ -1467,11 +1832,12 @@
             <span class="pos">${pos >= 0 ? `${pos + 1} / ${list.length}` : ''}</span>
             <button class="icon-btn" data-act="detail-next" title="다음 (→)" ${pos >= 0 && pos < list.length - 1 ? '' : 'disabled'}>${icon('right', 18)}</button>
             <span class="grow"></span>
-            ${c.hasHtml && !state.detailEdit ? `<span class="seg view-seg">
-              <button class="${showHtml ? 'on' : ''}" data-act="view-html" title="리수 화면에 보이던 모습">화면</button><button class="${showHtml ? '' : 'on'}" data-act="view-text" title="저장된 원문">원문</button>
+            ${(c.hasHtml || hasTrans) && !state.detailEdit ? `<span class="seg view-seg">
+              ${c.hasHtml ? `<button class="${showHtml ? 'on' : ''}" data-act="view-html" title="리수 화면에 보이던 모습">화면</button>` : ''}${hasTrans ? `<button class="${showTrans ? 'on' : ''}" data-act="view-trans" title="저장된 번역본">번역</button>` : ''}<button class="${!showHtml && !showTrans ? 'on' : ''}" data-act="view-text" title="저장된 원문">원문</button>
             </span><span class="bar-sep"></span>` : ''}
-            <button class="icon-btn" data-act="detail-copy" title="본문 복사">${icon('copy', 17)}</button>
-            <button class="icon-btn${state.detailEdit ? ' active' : ''}" data-act="detail-edit" title="${state.detailEdit ? '수정 완료' : '본문 수정'}">${icon(state.detailEdit ? 'check' : 'edit', 17)}</button>
+            <button class="icon-btn" data-act="detail-copy" title="${copyTitle}">${icon('copy', 17)}</button>
+            <button class="icon-btn${editingText ? ' active' : ''}" data-act="detail-edit" title="${editingText ? '원문 수정 완료' : '원문 수정'}">${icon(editingText ? 'check' : 'edit', 17)}</button>
+            <button class="btn sm ${editingTrans ? 'soft active' : 'ghost'} trans-edit-btn" data-act="detail-edit-trans" title="${editingTrans ? '번역 수정 완료' : hasTrans ? '번역본 수정' : '번역본 추가'}">${icon(editingTrans ? 'check' : 'languages', 15)}<span class="hide-xs">${editingTrans ? '번역 저장' : '번역 수정'}</span></button>
             <button class="icon-btn danger" data-act="detail-delete" title="삭제">${icon('trash', 17)}</button>
             <span class="bar-sep"></span>
             <button class="icon-btn" data-act="close-detail" title="닫기 (Esc)">${icon('x', 18)}</button>
@@ -1480,11 +1846,15 @@
             <article class="reader">
               <input id="d-title" class="reader-title" placeholder="제목 없음" value="${esc(c.title || '')}">
               <div class="reader-meta">${metaBits.join('<span class="dot"></span>')}</div>
-              ${state.detailEdit
-                ? `<textarea id="d-text" class="reader-edit">${esc(text)}</textarea>`
-                : showHtml
-                  ? '<div class="html-view" id="osb-html-host"></div>'
-                  : `<div class="reader-text">${renderText(text)}</div>`}
+              ${editingText
+                ? `<div class="edit-mode-hint">원문 수정 중</div><textarea id="d-text" class="reader-edit">${esc(text)}</textarea>`
+                : editingTrans
+                  ? `<div class="edit-mode-hint">번역 수정 중 · 내용을 비우고 저장하면 번역본이 삭제됩니다</div><textarea id="d-trans" class="reader-edit" placeholder="번역문을 입력하세요">${esc(trans)}</textarea>`
+                  : showHtml
+                    ? '<div class="html-view" id="osb-html-host"></div>'
+                    : showTrans
+                      ? `<div class="reader-text">${renderText(trans)}</div>`
+                      : `<div class="reader-text">${renderText(text)}</div>`}
             </article>
             ${state.sheetOpen ? '<div class="sheet-scrim" data-act="toggle-sheet"></div>' : ''}
             <aside class="props${state.sheetOpen ? ' open' : ''}">
@@ -1525,7 +1895,7 @@
   // ───────────────────────── 렌더링: 전체 ─────────────────────────
   // 편집기 높이를 내용에 맞춰 늘려 읽기 화면과 같은 크기로 보이게 한다
   function fitEditor() {
-    const ta = document.getElementById('d-text');
+    const ta = document.getElementById('d-text') || document.getElementById('d-trans');
     if (!ta) return;
     ta.style.height = 'auto';
     ta.style.height = ta.scrollHeight + 2 + 'px';
@@ -1593,6 +1963,21 @@
       state.bodies.set(c.id, ta.value);
       saveBody(c.id, ta.value);
     }
+    const taTrans = document.getElementById('d-trans');
+    if (taTrans) {
+      const prevTrans = state.translations.get(c.id) || '';
+      if (taTrans.value !== prevTrans) {
+        if (taTrans.value.trim()) {
+          c.hasTrans = true;
+          state.translations.set(c.id, taTrans.value);
+          saveTrans(c.id, taTrans.value);
+        } else {
+          delete c.hasTrans;
+          state.translations.delete(c.id);
+          removeTrans(c.id);
+        }
+      }
+    }
     return c;
   }
 
@@ -1610,7 +1995,7 @@
   function closeDetail() {
     if (collectDetail()) saveIndex();
     state.detailId = null;
-    state.detailEdit = false;
+    state.detailEdit = null;
     render();
   }
 
@@ -1621,7 +2006,7 @@
     if (!next) return;
     if (collectDetail()) saveIndex();
     state.detailId = next.id;
-    state.detailEdit = false;
+    state.detailEdit = null;
     render();
     const reader = document.querySelector('.reader');
     if (reader) reader.scrollTop = 0;
@@ -1673,7 +2058,7 @@
         finishModal(false);
         if (state.detailId && collectDetail()) saveIndex();
         state.detailId = null;
-        state.detailEdit = false;
+        state.detailEdit = null;
         state.mobilePanel = 'none';
         await api.hideContainer();
         return;
@@ -1762,7 +2147,8 @@
         state.detailId = id;
         state.detailEnter = true;
         state.sheetOpen = false;
-        state.detailEdit = false;
+        state.detailEdit = null;
+        state.detailView = 'auto';
         return render();
       case 'close-detail-bg':
         if (ev.target !== el) return;
@@ -1772,8 +2158,9 @@
         state.sheetOpen = !state.sheetOpen;
         return render();
       case 'view-html':
+      case 'view-trans':
       case 'view-text':
-        state.detailView = act === 'view-html' ? 'html' : 'text';
+        state.detailView = act.slice(5);
         return render();
       case 'detail-drop-html': return dropHtml(state.detailId);
       case 'detail-prev': return stepDetail(-1);
@@ -1786,17 +2173,54 @@
         saveIndex();
         return render();
       }
-      case 'detail-edit':
+      case 'detail-edit': {
+        const wasText = state.detailEdit === 'text';
         collectDetail();
         saveIndex();
-        if (state.detailEdit) toast('본문을 저장했습니다.', 'success');
-        state.detailEdit = !state.detailEdit;
+        if (wasText) {
+          state.detailEdit = null;
+          state.detailView = 'text';
+          toast('본문을 저장했습니다.', 'success');
+        } else {
+          state.detailEdit = 'text';
+        }
         render();
-        if (state.detailEdit) document.getElementById('d-text')?.focus({ preventScroll: true });
+        if (state.detailEdit === 'text') document.getElementById('d-text')?.focus({ preventScroll: true });
         return;
+      }
+      case 'detail-edit-trans': {
+        const wasTrans = state.detailEdit === 'trans';
+        collectDetail();
+        saveIndex();
+        const c = state.index.clips[state.detailId];
+        if (wasTrans) {
+          state.detailEdit = null;
+          state.detailView = c?.hasTrans ? 'trans' : 'auto';
+          toast(c?.hasTrans ? '번역을 저장했습니다.' : '번역을 비웠습니다.', 'success');
+        } else {
+          state.detailEdit = 'trans';
+        }
+        render();
+        if (state.detailEdit === 'trans') document.getElementById('d-trans')?.focus({ preventScroll: true });
+        return;
+      }
       case 'detail-copy': {
-        const ta = document.getElementById('d-text');
-        await copyText(ta ? ta.value : state.bodies.get(state.detailId) || '');
+        const c = state.index.clips[state.detailId];
+        const taTrans = document.getElementById('d-trans');
+        const taText = document.getElementById('d-text');
+        if (taTrans) {
+          await copyText(taTrans.value);
+          return toast('번역을 복사했습니다.', 'success');
+        }
+        if (taText) {
+          await copyText(taText.value);
+          return toast('본문을 복사했습니다.', 'success');
+        }
+        if (resolveDetailView(c) === 'trans') {
+          await copyText(state.translations.get(state.detailId) || '');
+          return toast('번역을 복사했습니다.', 'success');
+        }
+        await copyText(state.bodies.get(state.detailId) || '');
         return toast('본문을 복사했습니다.', 'success');
       }
       case 'detail-delete': {
@@ -1806,6 +2230,8 @@
       }
 
       // 채팅 패널
+      case 'p-trans':
+        return togglePickerItemTranslation(el.dataset.key);
       case 'p-toggle': {
         const p = state.picker;
         const k = el.dataset.key;
@@ -1827,7 +2253,7 @@
       renderCardsOnly();
     } else if (t.id === 'p-tags' && state.picker) {
       state.picker.tags = t.value;
-    } else if (t.id === 'd-text') {
+    } else if (t.id === 'd-text' || t.id === 'd-trans') {
       const reader = document.querySelector('.reader');
       const top = reader?.scrollTop;
       fitEditor();
@@ -2016,9 +2442,15 @@
     .card-foot{display:flex;align-items:center;flex-wrap:wrap;gap:5px;margin-top:2px}
     .card-folder{display:inline-flex;align-items:center;gap:4px;font-size:12px;color:var(--muted);margin-right:2px}
     .card-memo{margin-left:auto;color:var(--muted)}
-    .html-mark{display:inline-flex;color:var(--accent)}
+    .html-mark,.trans-mark{display:inline-flex;color:var(--accent)}
     .view-seg{margin-right:2px}
     .view-seg button{font-size:12px;padding:4px 10px}
+    .trans-edit-btn{height:30px;padding:0 9px;font-size:12px;gap:5px;margin:0 2px}
+    .edit-mode-hint{margin:0 auto 14px;font-size:12px;font-weight:600;color:var(--accent)}
+    .picker-trans-btn{height:22px;padding:0 8px;border-radius:11px;border:1px solid var(--border-strong);background:transparent;color:var(--text-2);font-size:11px;font-weight:600;white-space:nowrap;flex-shrink:0;transition:background .12s,border-color .12s,color .12s}
+    .picker-trans-btn:hover:not(:disabled){background:var(--hover);border-color:var(--accent);color:var(--accent)}
+    .picker-trans-btn.active{background:var(--accent-weak);border-color:var(--accent);color:var(--accent)}
+    .picker-trans-btn:disabled{opacity:.45;cursor:default}
     .html-view{font-size:15.5px;line-height:1.8;color:var(--text)}
     .empty{grid-column:1/-1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px;padding:56px 20px;color:var(--muted);text-align:center}
     .empty p{margin:4px 0 0}
@@ -2174,7 +2606,8 @@
 
   async function openUI() {
     state.detailId = null;
-    state.detailEdit = false;
+    state.detailEdit = null;
+    state.detailView = 'auto';
     state.mobilePanel = 'none';
     applyTheme();
     render();

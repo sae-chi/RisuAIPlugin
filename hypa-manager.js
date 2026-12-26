@@ -345,6 +345,230 @@
       }
     }
 
+    function getMessageDisplayText(message) {
+      if (!message) return ''
+      if (message.cbsError) return message.cbsError
+      return getMessageText(message)
+    }
+
+    function stripHtmlAndMarkdownForMatch(text, stripThoughts = true) {
+      let s = String(text ?? '')
+      s = s.replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, ' ')
+      s = s.replace(/<risu-style\b[^>]*>[\s\S]*?<\/risu-style>/gi, ' ')
+      s = s.replace(/<style-data\b[^>]*>(?:<\/style-data>)?/gi, ' ')
+      if (stripThoughts) {
+        s = s.replace(/<Thoughts>[\s\S]*?<\/Thoughts>/gi, ' ')
+        s = s.replace(/<Thought>[\s\S]*?<\/Thought>/gi, ' ')
+        s = s.replace(/<details>\s*<summary>[^<]*<\/summary>[\s\S]*?<\/details>/gi, ' ')
+      }
+      s = s.replace(/<tool_call>[\s\S]*?<\/tool_call>/gi, ' ')
+      s = s.replace(/<[^>]+>/g, ' ')
+      s = s
+        .replace(/&amp;/gi, '&')
+        .replace(/&lt;/gi, '<')
+        .replace(/&gt;/gi, '>')
+        .replace(/&quot;/gi, '"')
+        .replace(/&#0*39;|&apos;|&#x0*27;/gi, "'")
+        .replace(/&nbsp;/gi, ' ')
+      s = s.replace(/[*_~`#>|\\]+/g, ' ')
+      return s.replace(/\s+/g, ' ').trim().toLowerCase()
+    }
+
+    function extractPlainTextRuns(text, maxRunLength = 0) {
+      const stripped = String(text ?? '')
+        .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, '\n')
+        .replace(/<Thoughts>[\s\S]*?<\/Thoughts>/gi, '\n')
+        .replace(/<Thought>[\s\S]*?<\/Thought>/gi, '\n')
+        .replace(/<tool_call>[\s\S]*?<\/tool_call>/gi, '\n')
+        .replace(/\{\{[\s\S]*?\}\}/g, '\n')
+        .replace(/<[^>]+>/g, '\n')
+
+      const collectRuns = (source, splitRe) => source
+        .split(splitRe)
+        .map(part => part.trim())
+        .filter(Boolean)
+
+      const strictRuns = collectRuns(stripped, /[\r\n*_~`#[\]>\\|&<>"'“”‘’]+/)
+      let runs = strictRuns
+      if (!runs.some(run => run.length >= 12)) {
+        const looseRuns = collectRuns(stripped, /[\r\n*_~`#[\]>\\|&<>]+/)
+        runs = [...strictRuns, ...looseRuns]
+      }
+      if (!runs.length) {
+        runs = collectRuns(String(text ?? '').replace(/<[^>]+>/g, '\n'), /[\r\n*_~`#[\]>\\|&<>"'“”‘’]+/)
+      }
+
+      const unique = []
+      const seen = new Set()
+      for (const run of runs) {
+        const clipped = maxRunLength > 0 && run.length > maxRunLength ? run.slice(0, maxRunLength).trim() : run
+        if (!clipped || seen.has(clipped)) continue
+        seen.add(clipped)
+        unique.push(clipped)
+      }
+      return unique
+    }
+
+    function extractCacheSearchAnchors(text, maxCount = 3, maxRunLength = 64) {
+      const unique = extractPlainTextRuns(text, maxRunLength)
+      const preferred = unique.filter(r => r.length >= 16).sort((a, b) => b.length - a.length)
+      const medium = unique.filter(r => r.length >= 8 && r.length < 16).sort((a, b) => b.length - a.length)
+      const tiny = unique.filter(r => r.length >= 4 && r.length < 8).sort((a, b) => b.length - a.length)
+      const ordered = [...preferred, ...medium, ...tiny]
+
+      const picked = []
+      for (const candidate of ordered) {
+        if (picked.some(existing => existing.includes(candidate) || candidate.includes(existing))) continue
+        picked.push(candidate)
+        if (picked.length >= maxCount) break
+      }
+      if (!picked.length && unique.length) {
+        picked.push(unique.slice().sort((a, b) => b.length - a.length)[0])
+      }
+      return picked
+    }
+
+    function scoreTranslationCacheCandidate(baseText, candidateKey) {
+      if (typeof candidateKey !== 'string' || !candidateKey) return 0
+      const msgFull = stripHtmlAndMarkdownForMatch(baseText, false)
+      const keyFull = stripHtmlAndMarkdownForMatch(candidateKey, false)
+      if (msgFull && msgFull === keyFull) return 1000
+
+      const msgBody = stripHtmlAndMarkdownForMatch(baseText, true)
+      const keyBody = stripHtmlAndMarkdownForMatch(candidateKey, true)
+      if (msgBody && msgBody === keyBody) return 950
+
+      const a = msgBody || msgFull
+      const b = keyBody || keyFull
+      if (!a || !b) return 0
+
+      const ratio = Math.min(a.length, b.length) / Math.max(a.length, b.length)
+      if (b.includes(a) && (a.length >= 12 || ratio >= 0.65) && ratio >= 0.35) {
+        return 700 + Math.round(ratio * 200)
+      }
+      if (a.includes(b) && (b.length >= 20 || ratio >= 0.65) && ratio >= 0.2) {
+        return 650 + Math.round(ratio * 200)
+      }
+
+      const runs = extractCacheSearchAnchors(baseText, 12, 0)
+        .map(r => r.replace(/\s+/g, ' ').trim().toLowerCase())
+        .filter(r => r.length >= 8)
+      if (!runs.length) return 0
+
+      let totalChars = 0
+      let matchedChars = 0
+      for (const run of runs) {
+        totalChars += run.length
+        if (b.includes(run)) matchedChars += run.length
+      }
+      const msgCoverage = totalChars > 0 ? matchedChars / totalChars : 0
+      const keyCoverage = Math.min(1, matchedChars / b.length)
+
+      if ((matchedChars >= 24 || matchedChars === totalChars) && msgCoverage >= 0.65 && keyCoverage >= 0.35 && b.length <= Math.max(a.length * 2.5 + 200, 260)) {
+        return 400 + Math.round(msgCoverage * 200) + Math.round(ratio * 100)
+      }
+      if (matchedChars >= 32 && keyCoverage >= 0.55 && a.length >= b.length * 0.5) {
+        return 400 + Math.round(keyCoverage * 200) + Math.round(ratio * 100)
+      }
+      return 0
+    }
+
+    async function lookupMessageTranslationCache(message, chatMessageIndex) {
+      if (!message || message.role === 'system') return { found: false, text: null }
+      const rawData = typeof message.data === 'string' ? message.data : String(message.data?.[0] ?? '')
+      const displayText = message.cbsError ? rawData : getMessageText(message)
+      if (!displayText && !rawData) return { found: false, text: null }
+
+      const exactCandidates = []
+      const addCandidate = value => {
+        if (typeof value !== 'string' || !value) return
+        if (!exactCandidates.includes(value)) exactCandidates.push(value)
+      }
+
+      let baseText = displayText || rawData
+      if (!message.isFirstMessage && baseText.includes('{{') && typeof Risuai.parseRisuChat === 'function') {
+        try {
+          const parsed = await Risuai.parseRisuChat(baseText, {
+            messageIndex: chatMessageIndex,
+            role: message.role,
+            cbsConditions: { firstmsg: false, chatRole: message.role },
+            runVar: false,
+            rmVar: true,
+            processRegex: false
+          })
+          if (typeof parsed === 'string' && parsed) {
+            baseText = parsed
+            addCandidate(parsed)
+          }
+        } catch (error) {
+          console.warn('[Hypa Manager] 메시지 CBS 해석 건너뜀:', error)
+        }
+      }
+
+      addCandidate(displayText)
+      addCandidate(rawData)
+      addCandidate(baseText.trim())
+      addCandidate(displayText.trim())
+
+      const hasGet = typeof Risuai.getTranslationCache === 'function'
+      const hasSearch = typeof Risuai.searchTranslationCache === 'function'
+      if (!hasGet && !hasSearch) {
+        throw new Error('번역 캐시 API를 지원하지 않는 RisuAI 버전입니다.')
+      }
+
+      let apiWorked = false
+      let lastError = null
+
+      if (hasGet) {
+        for (const key of exactCandidates) {
+          try {
+            const cached = await Risuai.getTranslationCache(key)
+            apiWorked = true
+            if (typeof cached === 'string' && cached.trim().length > 0) {
+              return { found: true, text: cached }
+            }
+          } catch (error) {
+            console.warn('[Hypa Manager] getTranslationCache 오류:', error)
+            lastError = error
+            break
+          }
+        }
+      }
+
+      if (hasSearch) {
+        const anchors = extractCacheSearchAnchors(baseText, 3)
+        const baseLen = stripHtmlAndMarkdownForMatch(baseText, true).length || baseText.length
+        for (const anchor of anchors) {
+          let results
+          try {
+            results = await Risuai.searchTranslationCache(anchor)
+            apiWorked = true
+          } catch (error) {
+            console.warn('[Hypa Manager] searchTranslationCache 오류:', error)
+            lastError = error
+            break
+          }
+          if (!Array.isArray(results) || !results.length) continue
+          let best = null
+          for (const item of results) {
+            if (!item || typeof item.value !== 'string' || !item.value.trim()) continue
+            const score = scoreTranslationCacheCandidate(baseText, item.key)
+            if (score <= 0) continue
+            const diff = Math.abs((stripHtmlAndMarkdownForMatch(item.key, true).length || item.key.length) - baseLen)
+            if (!best || score > best.score || (score === best.score && diff < best.diff)) {
+              best = { value: item.value, score, diff }
+            }
+          }
+          if (best) return { found: true, text: best.value }
+        }
+      }
+
+      if (!apiWorked && lastError) {
+        throw new Error('번역 캐시 조회 실패: ' + (lastError?.message || String(lastError)))
+      }
+      return { found: false, text: null }
+    }
+
     async function getConfig() {
       await promptSaveQueue
       const savedPrompt = (await Risuai.getArgument('summary_prompt') ?? '').trim()
@@ -948,7 +1172,7 @@
 
         /* ── 메시지 목록 ── */
         '.msg-preview { background: var(--c-surface); border: 1px solid var(--c-border); border-radius: var(--radius-md); max-height: 340px; overflow-y: auto; }' +
-        '.msg-row { display: grid; grid-template-columns: 18px 34px minmax(60px, auto) 1fr; align-items: center; gap: 10px; padding: 9px 14px; border-bottom: 1px solid rgba(255,255,255,.04); font-size: 13px; cursor: pointer; transition: background .1s; }' +
+        '.msg-row { display: grid; grid-template-columns: 18px 34px minmax(60px, auto) 1fr auto; align-items: center; gap: 10px; padding: 9px 14px; border-bottom: 1px solid rgba(255,255,255,.04); font-size: 13px; cursor: pointer; transition: background .1s; }' +
         '.msg-row:last-child { border-bottom: none; }' +
         '.msg-row:hover { background: rgba(255,255,255,.025); }' +
         '.msg-row.selected { background: rgba(74,184,208,.07); }' +
@@ -960,12 +1184,17 @@
         '.msg-role-char { color: var(--c-char); font-size: 11.5px; font-weight: 600; flex-shrink: 0; }' +
         '.msg-role-system { color: var(--c-text-muted); font-size: 11.5px; flex-shrink: 0; }' +
         '.msg-text { color: var(--c-text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; line-height: 1.5; }' +
+        '.msg-trans-btn { padding: 3px 8px; font-size: 11px; flex-shrink: 0; }' +
+        '.msg-trans-btn.active, #message-dialog-trans.active { background: var(--c-accent-dim); border-color: var(--c-accent-border); color: var(--c-accent); }' +
+        '.msg-trans-btn.active:hover, #message-dialog-trans.active:hover { background: rgba(74,184,208,.18); border-color: rgba(74,184,208,.45); color: #7cd8eb; }' +
         '.msg-row:focus-visible { outline: 2px solid var(--c-accent); outline-offset: -2px; }' +
         '#message-dialog { margin: auto; width: min(760px, 94vw); max-height: 86vh; padding: 0; background: var(--c-bg); color: var(--c-text); border: 1px solid var(--c-accent-border); border-radius: var(--radius-lg); box-shadow: var(--shadow-panel); }' +
         '#message-dialog[open] { display: flex; flex-direction: column; }' +
         '#message-dialog::backdrop { background: transparent; }' +
         '.message-dialog-header { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 16px 20px; border-bottom: 1px solid var(--c-border); flex-shrink: 0; }' +
+        '.message-dialog-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }' +
         '#message-dialog-title { min-width: 0; overflow-wrap: anywhere; }' +
+        '#message-dialog-trans[hidden] { display: none; }' +
         '#message-dialog-close { flex-shrink: 0; }' +
         '#message-dialog-content { padding: 20px; overflow-y: auto; min-height: 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 14px; line-height: 1.75; }' +
         '.empty { padding: 28px 16px; color: var(--c-text-muted); font-size: 13px; text-align: center; }' +
@@ -1031,7 +1260,7 @@
           '.btn-row .btn { flex-basis: calc(50% - 4px); }' +
           '.preset-actions, .slot-save { grid-template-columns: 1fr; }' +
           '.slot-actions { width: 100%; justify-content: flex-end; }' +
-          '.msg-row { grid-template-columns: 16px 28px 54px 1fr; gap: 7px; }' +
+          '.msg-row { grid-template-columns: 16px 28px 54px 1fr auto; gap: 7px; }' +
           '.tab-btn { font-size: 12px; padding: 7px 12px; }' +
         '}' +
 
@@ -1063,14 +1292,18 @@
             const isSystem = m.role === 'system'
             const isUser = m.role === 'user'
             const role = m.isFirstMessage ? '첫 메시지' : (isSystem ? '시스템' : (isUser ? '사용자' : (m.name ?? '캐릭터')))
-            const text = m.cbsError || getMessageText(m)
+            const text = getMessageDisplayText(m)
             const cls = isSystem ? 'msg-role-system' : (isUser ? 'msg-role-user' : 'msg-role-char')
             const disabled = isSystem ? ' disabled' : ''
+            const transBtn = isSystem
+              ? ''
+              : '<button class="mini-btn msg-trans-btn" type="button" data-idx="' + i + '" aria-pressed="false" title="번역 캐시로 전환">번역</button>'
             return '<div class="msg-row' + (m.isFirstMessage ? ' first-message' : '') + '" data-idx="' + i + '" tabindex="0" aria-haspopup="dialog" title="클릭해서 전문 보기">' +
               '<input class="msg-check" type="checkbox" data-idx="' + i + '"' + disabled + '>' +
               '<span class="msg-idx">' + i + '</span>' +
               '<span class="' + cls + '">' + esc(role) + '</span>' +
               '<span class="msg-text">' + esc(text) + '</span>' +
+              transBtn +
             '</div>'
           }).join('')
 
@@ -1078,7 +1311,7 @@
 
 
         '<dialog id="message-dialog" aria-labelledby="message-dialog-title">' +
-          '<div class="message-dialog-header"><h2 id="message-dialog-title">메시지 전문</h2><button class="mini-btn" id="message-dialog-close" type="button" autofocus>닫기</button></div>' +
+          '<div class="message-dialog-header"><h2 id="message-dialog-title">메시지 전문</h2><div class="message-dialog-actions"><button class="mini-btn" id="message-dialog-trans" type="button" aria-pressed="false" hidden>번역 보기</button><button class="mini-btn" id="message-dialog-close" type="button" autofocus>닫기</button></div></div>' +
           '<div id="message-dialog-content"></div>' +
         '</dialog>' +
         '<div class="panel">' +
@@ -1225,8 +1458,132 @@
         input.addEventListener('click', event => event.stopPropagation())
         input.addEventListener('change', updateSelectionState)
       })
+      const hasFirstMessage = !!messages[0]?.isFirstMessage
+      const translationStates = messages.map(() => ({
+        status: 'idle',
+        text: null,
+        showingTranslated: false
+      }))
       const messageDialog = document.getElementById('message-dialog')
+      const dialogTitle = document.getElementById('message-dialog-title')
+      const dialogContent = document.getElementById('message-dialog-content')
+      const dialogTransBtn = document.getElementById('message-dialog-trans')
+      let activeDialogIndex = null
+
+      function getRoleLabel(message) {
+        if (!message) return ''
+        if (message.isFirstMessage) return '첫 메시지'
+        if (message.role === 'system') return '시스템'
+        if (message.role === 'user') return '사용자'
+        return message.name ?? '캐릭터'
+      }
+
+      function getCurrentDisplayText(index) {
+        const state = translationStates[index]
+        if (state?.showingTranslated && typeof state.text === 'string') return state.text
+        return getMessageDisplayText(messages[index])
+      }
+
+      function applyTransButtonState(button, state, isDialog) {
+        if (!button || !state) return
+        if (state.status === 'loading') {
+          button.textContent = isDialog ? '캐시 조회 중...' : '조회 중'
+          button.disabled = true
+          button.classList.remove('active')
+          button.setAttribute('aria-pressed', String(state.showingTranslated))
+          button.setAttribute('aria-busy', 'true')
+          button.title = '번역 캐시를 조회하는 중입니다.'
+          return
+        }
+        button.removeAttribute('aria-busy')
+        if (state.status === 'missing') {
+          button.textContent = '캐시 없음'
+          button.disabled = true
+          button.classList.remove('active')
+          button.setAttribute('aria-pressed', 'false')
+          button.title = '이 메시지의 저장된 번역 캐시가 없습니다.'
+          return
+        }
+        button.disabled = false
+        if (state.showingTranslated) {
+          button.textContent = isDialog ? '원문 보기' : '원문'
+          button.classList.add('active')
+          button.setAttribute('aria-pressed', 'true')
+          button.title = '원문으로 전환'
+        } else {
+          button.textContent = isDialog ? '번역 보기' : '번역'
+          button.classList.remove('active')
+          button.setAttribute('aria-pressed', 'false')
+          button.title = '번역 캐시로 전환'
+        }
+      }
+
+      function syncMessageView(index) {
+        const message = messages[index]
+        const state = translationStates[index]
+        if (!message || !state) return
+        const displayText = getCurrentDisplayText(index)
+        const row = document.querySelector('#tab-summarize .msg-row[data-idx="' + index + '"]')
+        if (row) {
+          const textEl = row.querySelector('.msg-text')
+          if (textEl) textEl.textContent = displayText
+          row.classList.toggle('translated', state.showingTranslated)
+          applyTransButtonState(row.querySelector('.msg-trans-btn'), state, false)
+        }
+        if (activeDialogIndex === index && messageDialog.open) {
+          const role = getRoleLabel(message)
+          dialogTitle.textContent = '#' + index + ' · ' + role + (state.showingTranslated ? ' · 번역본' : '')
+          dialogContent.textContent = displayText
+          dialogTransBtn.hidden = message.role === 'system'
+          if (!dialogTransBtn.hidden) applyTransButtonState(dialogTransBtn, state, true)
+        }
+      }
+
+      async function toggleMessageTranslation(index) {
+        const message = messages[index]
+        const state = translationStates[index]
+        if (!message || !state || message.role === 'system') return
+        if (state.status === 'loading' || state.status === 'missing') return
+
+        if (state.status === 'found') {
+          state.showingTranslated = !state.showingTranslated
+          syncMessageView(index)
+          return
+        }
+
+        state.status = 'loading'
+        syncMessageView(index)
+        try {
+          const chatMessageIndex = message.isFirstMessage ? -1 : (hasFirstMessage ? index - 1 : index)
+          const result = await lookupMessageTranslationCache(message, chatMessageIndex)
+          if (unloaded || !panel?.isConnected) return
+          if (result.found) {
+            state.status = 'found'
+            state.text = result.text
+            state.showingTranslated = true
+          } else {
+            state.status = 'missing'
+            state.text = null
+            state.showingTranslated = false
+          }
+        } catch (error) {
+          console.error('[Hypa Manager] 번역 캐시 조회 실패:', error)
+          if (unloaded || !panel?.isConnected) return
+          state.status = 'error'
+          state.showingTranslated = false
+          showMsg('msg', error?.message || '번역 캐시 조회에 실패했습니다.', true)
+        }
+        syncMessageView(index)
+      }
+
       document.getElementById('message-dialog-close').addEventListener('click', () => messageDialog.close())
+      messageDialog.addEventListener('close', () => {
+        activeDialogIndex = null
+        dialogTransBtn.hidden = true
+      })
+      dialogTransBtn.addEventListener('click', () => {
+        if (activeDialogIndex !== null) toggleMessageTranslation(activeDialogIndex)
+      })
       messageDialog.addEventListener('click', event => {
         if (event.target !== messageDialog) return
         const rect = messageDialog.getBoundingClientRect()
@@ -1236,16 +1593,29 @@
         }
       })
       function openMessageDialog(row) {
-        const role = row.querySelector('.msg-role-system, .msg-role-user, .msg-role-char').textContent
-        document.getElementById('message-dialog-title').textContent = '#' + row.dataset.idx + ' · ' + role
-        const content = document.getElementById('message-dialog-content')
-        content.textContent = row.querySelector('.msg-text').textContent
+        const index = Number(row.dataset.idx)
+        if (!Number.isInteger(index) || !messages[index]) return
+        activeDialogIndex = index
+        const message = messages[index]
+        const state = translationStates[index]
+        const role = getRoleLabel(message)
+        dialogTitle.textContent = '#' + index + ' · ' + role + (state?.showingTranslated ? ' · 번역본' : '')
+        dialogContent.textContent = getCurrentDisplayText(index)
+        dialogTransBtn.hidden = message.role === 'system'
+        if (!dialogTransBtn.hidden) applyTransButtonState(dialogTransBtn, state, true)
         messageDialog.showModal()
-        content.scrollTop = 0
+        dialogContent.scrollTop = 0
       }
+      document.querySelectorAll('.msg-trans-btn').forEach(btn => {
+        btn.addEventListener('click', event => {
+          event.stopPropagation()
+          const index = Number(btn.dataset.idx)
+          if (Number.isInteger(index)) toggleMessageTranslation(index)
+        })
+      })
       document.querySelectorAll('.msg-row').forEach(row => {
         row.addEventListener('click', event => {
-          if (event.target?.classList?.contains('msg-check')) return
+          if (event.target?.closest?.('.msg-check, .msg-trans-btn')) return
           openMessageDialog(row)
         })
         row.addEventListener('keydown', event => {
@@ -1430,16 +1800,17 @@
         try {
           const number = Number(button.dataset.eventIndex) + 1
           if (button.dataset.eventAction === 'preview') {
-            document.getElementById('message-dialog-title').textContent = '사건 ' + number + ' · 선별 당시 내용 · 메시지 ' + selected.indexes[0] + '~' + selected.indexes.at(-1)
-            const content = document.getElementById('message-dialog-content')
-            content.textContent = selected.indexes.map(index => {
+            activeDialogIndex = null
+            dialogTransBtn.hidden = true
+            dialogTitle.textContent = '사건 ' + number + ' · 선별 당시 내용 · 메시지 ' + selected.indexes[0] + '~' + selected.indexes.at(-1)
+            dialogContent.textContent = selected.indexes.map(index => {
               const message = result.messages[index]
               const role = message.isFirstMessage ? '첫 메시지' : message.role === 'user' ? '사용자' : (message.name ?? '캐릭터')
               const text = getMessageText(message)
               return '[#' + index + ' · ' + role + ']\n' + text
             }).join('\n\n')
             messageDialog.showModal()
-            content.scrollTop = 0
+            dialogContent.scrollTop = 0
           } else if (button.dataset.eventAction === 'apply') {
             await assertEventChat()
             if (eventSession.result !== result || !eventIndexesMatch(result.messages, messages, selected.indexes)) {

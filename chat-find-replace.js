@@ -26,6 +26,11 @@
     editingMatch: null,
     viewingMatch: null,
     globalStats: { characterCount: 0, chatCount: 0 },
+    translationStates: new Map(),
+    translationTargets: new Map(),
+    translationCacheEntries: null,
+    openSessionId: 0,
+    searchRunId: 0,
   };
 
   const foldLimit = 900;
@@ -45,6 +50,287 @@
       .replace(/"/g, "&quot;");
 
   const clone = (value) => JSON.parse(JSON.stringify(value));
+
+  function stripHtmlAndMarkdownForMatch(text, stripThoughts = true) {
+    let s = String(text ?? "");
+    s = s.replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, " ");
+    s = s.replace(/<risu-style\b[^>]*>[\s\S]*?<\/risu-style>/gi, " ");
+    s = s.replace(/<style-data\b[^>]*>(?:<\/style-data>)?/gi, " ");
+    if (stripThoughts) {
+      s = s.replace(/<Thoughts>[\s\S]*?<\/Thoughts>/gi, " ");
+      s = s.replace(/<Thought>[\s\S]*?<\/Thought>/gi, " ");
+      s = s.replace(/<details>\s*<summary>[^<]*<\/summary>[\s\S]*?<\/details>/gi, " ");
+    }
+    s = s.replace(/<tool_call>[\s\S]*?<\/tool_call>/gi, " ");
+    s = s.replace(/<[^>]+>/g, " ");
+    s = s
+      .replace(/&amp;/gi, "&")
+      .replace(/&lt;/gi, "<")
+      .replace(/&gt;/gi, ">")
+      .replace(/&quot;/gi, '"')
+      .replace(/&#0*39;|&apos;|&#x0*27;/gi, "'")
+      .replace(/&nbsp;/gi, " ");
+    s = s.replace(/[*_~`#>|\\]+/g, " ");
+    return s.replace(/\s+/g, " ").trim().toLowerCase();
+  }
+
+  function extractPlainTextRuns(text, maxRunLength = 0) {
+    const stripped = String(text ?? "")
+      .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, "\n")
+      .replace(/<Thoughts>[\s\S]*?<\/Thoughts>/gi, "\n")
+      .replace(/<Thought>[\s\S]*?<\/Thought>/gi, "\n")
+      .replace(/<tool_call>[\s\S]*?<\/tool_call>/gi, "\n")
+      .replace(/\{\{[\s\S]*?\}\}/g, "\n")
+      .replace(/<[^>]+>/g, "\n");
+
+    const collectRuns = (source, splitRe) =>
+      source
+        .split(splitRe)
+        .map((part) => part.trim())
+        .filter(Boolean);
+
+    const strictRuns = collectRuns(stripped, /[\r\n*_~`#[\]>\\|&<>"'“”‘’]+/);
+    let runs = strictRuns;
+    if (!runs.some((run) => run.length >= 12)) {
+      const looseRuns = collectRuns(stripped, /[\r\n*_~`#[\]>\\|&<>]+/);
+      runs = [...strictRuns, ...looseRuns];
+    }
+    if (!runs.length) {
+      runs = collectRuns(String(text ?? "").replace(/<[^>]+>/g, "\n"), /[\r\n*_~`#[\]>\\|&<>"'“”‘’]+/);
+    }
+
+    const unique = [];
+    const seen = new Set();
+    for (const run of runs) {
+      const clipped = maxRunLength > 0 && run.length > maxRunLength ? run.slice(0, maxRunLength).trim() : run;
+      if (!clipped || seen.has(clipped)) continue;
+      seen.add(clipped);
+      unique.push(clipped);
+    }
+    return unique;
+  }
+
+  function extractCacheSearchAnchors(text, maxCount = 3, maxRunLength = 64) {
+    const unique = extractPlainTextRuns(text, maxRunLength);
+    const preferred = unique.filter((r) => r.length >= 16).sort((a, b) => b.length - a.length);
+    const medium = unique.filter((r) => r.length >= 8 && r.length < 16).sort((a, b) => b.length - a.length);
+    const tiny = unique.filter((r) => r.length >= 4 && r.length < 8).sort((a, b) => b.length - a.length);
+    const ordered = [...preferred, ...medium, ...tiny];
+
+    const picked = [];
+    for (const candidate of ordered) {
+      if (picked.some((existing) => existing.includes(candidate) || candidate.includes(existing))) continue;
+      picked.push(candidate);
+      if (picked.length >= maxCount) break;
+    }
+    if (!picked.length && unique.length) {
+      picked.push(unique.slice().sort((a, b) => b.length - a.length)[0]);
+    }
+    return picked;
+  }
+
+  function scoreTranslationCacheCandidate(baseText, candidateKey) {
+    if (typeof candidateKey !== "string" || !candidateKey) return 0;
+    const msgFull = stripHtmlAndMarkdownForMatch(baseText, false);
+    const keyFull = stripHtmlAndMarkdownForMatch(candidateKey, false);
+    if (msgFull && msgFull === keyFull) return 1000;
+
+    const msgBody = stripHtmlAndMarkdownForMatch(baseText, true);
+    const keyBody = stripHtmlAndMarkdownForMatch(candidateKey, true);
+    if (msgBody && msgBody === keyBody) return 950;
+
+    const a = msgBody || msgFull;
+    const b = keyBody || keyFull;
+    if (!a || !b) return 0;
+
+    const ratio = Math.min(a.length, b.length) / Math.max(a.length, b.length);
+    if (b.includes(a) && (a.length >= 12 || ratio >= 0.65) && ratio >= 0.35) {
+      return 700 + Math.round(ratio * 200);
+    }
+    if (a.includes(b) && (b.length >= 20 || ratio >= 0.65) && ratio >= 0.2) {
+      return 650 + Math.round(ratio * 200);
+    }
+
+    const runs = extractCacheSearchAnchors(baseText, 12, 0)
+      .map((r) => r.replace(/\s+/g, " ").trim().toLowerCase())
+      .filter((r) => r.length >= 8);
+    if (!runs.length) return 0;
+
+    let totalChars = 0;
+    let matchedChars = 0;
+    for (const run of runs) {
+      totalChars += run.length;
+      if (b.includes(run)) matchedChars += run.length;
+    }
+    const msgCoverage = totalChars > 0 ? matchedChars / totalChars : 0;
+    const keyCoverage = Math.min(1, matchedChars / b.length);
+
+    if ((matchedChars >= 24 || matchedChars === totalChars) && msgCoverage >= 0.65 && keyCoverage >= 0.35 && b.length <= Math.max(a.length * 2.5 + 200, 260)) {
+      return 400 + Math.round(msgCoverage * 200) + Math.round(ratio * 100);
+    }
+    if (matchedChars >= 32 && keyCoverage >= 0.55 && a.length >= b.length * 0.5) {
+      return 400 + Math.round(keyCoverage * 200) + Math.round(ratio * 100);
+    }
+    return 0;
+  }
+
+  async function lookupMessageTranslationCache(text, options = {}) {
+    const rawText = String(text ?? "");
+    if (!rawText.trim()) return { found: false, text: null };
+
+    const exactCandidates = [];
+    const addCandidate = (value) => {
+      if (typeof value !== "string" || !value) return;
+      if (!exactCandidates.includes(value)) exactCandidates.push(value);
+    };
+
+    let baseText = rawText;
+    if (options.allowCbsParse && baseText.includes("{{") && typeof api.parseRisuChat === "function") {
+      try {
+        const chatRole = options.rawRole || (options.role === "assistant" ? "char" : options.role);
+        const parsed = await api.parseRisuChat(baseText, {
+          messageIndex: options.messageIndex,
+          role: chatRole,
+          cbsConditions: { firstmsg: false, chatRole },
+          runVar: false,
+          rmVar: true,
+          processRegex: false,
+        });
+        if (typeof parsed === "string" && parsed) {
+          baseText = parsed;
+          addCandidate(parsed);
+        }
+      } catch (error) {
+        console.warn("[Chat Find & Replace] 메시지 CBS 해석 건너뜀:", error);
+      }
+    }
+
+    addCandidate(rawText);
+    addCandidate(baseText.trim());
+    addCandidate(rawText.trim());
+
+    const hasGet = typeof api.getTranslationCache === "function";
+    const hasSearch = typeof api.searchTranslationCache === "function";
+    if (!hasGet && !hasSearch) {
+      throw new Error("번역 캐시 API를 지원하지 않는 RisuAI 버전입니다.");
+    }
+
+    let apiWorked = false;
+    let lastError = null;
+
+    if (hasGet) {
+      for (const key of exactCandidates) {
+        try {
+          const cached = await api.getTranslationCache(key);
+          apiWorked = true;
+          if (typeof cached === "string" && cached.trim().length > 0) {
+            return { found: true, text: cached };
+          }
+        } catch (error) {
+          console.warn("[Chat Find & Replace] getTranslationCache 오류:", error);
+          lastError = error;
+          break;
+        }
+      }
+    }
+
+    if (hasSearch) {
+      const anchors = extractCacheSearchAnchors(baseText, 3);
+      const baseLen = stripHtmlAndMarkdownForMatch(baseText, true).length || baseText.length;
+      for (const anchor of anchors) {
+        let results;
+        try {
+          results = await api.searchTranslationCache(anchor);
+          apiWorked = true;
+        } catch (error) {
+          console.warn("[Chat Find & Replace] searchTranslationCache 오류:", error);
+          lastError = error;
+          break;
+        }
+        if (!Array.isArray(results) || !results.length) continue;
+        let best = null;
+        for (const item of results) {
+          if (!item || typeof item.value !== "string" || !item.value.trim()) continue;
+          const score = scoreTranslationCacheCandidate(baseText, item.key);
+          if (score <= 0) continue;
+          const diff = Math.abs((stripHtmlAndMarkdownForMatch(item.key, true).length || item.key.length) - baseLen);
+          if (!best || score > best.score || (score === best.score && diff < best.diff)) {
+            best = { value: item.value, score, diff };
+          }
+        }
+        if (best) return { found: true, text: best.value };
+      }
+    }
+
+    if (!apiWorked && lastError) {
+      throw new Error(`번역 캐시 조회 실패: ${lastError?.message || String(lastError)}`);
+    }
+    return { found: false, text: null };
+  }
+
+  function getMessageTransKey(info) {
+    if (state.scope === "global" || info.characterIndex != null) {
+      return `global:${info.characterIndex}:${info.chatIndex}:${info.messageIndex}`;
+    }
+    return `current:${state.charIndex}:${state.chatIndex}:${info.messageIndex}`;
+  }
+
+  function getTranslationState(transKey, sourceText) {
+    const existing = state.translationStates.get(transKey);
+    if (existing && existing.sourceText === sourceText) return existing;
+    const fresh = { status: "idle", text: null, showingTranslated: false, sourceText };
+    state.translationStates.set(transKey, fresh);
+    return fresh;
+  }
+
+  function describeTransButton(transState, isModal = false) {
+    if (!transState || transState.status === "loading") {
+      return {
+        label: isModal ? "캐시 조회 중..." : "조회 중",
+        disabled: true,
+        active: false,
+        busy: true,
+        title: "번역 캐시를 조회하는 중입니다.",
+      };
+    }
+    if (transState.status === "missing") {
+      return {
+        label: "캐시 없음",
+        disabled: true,
+        active: false,
+        busy: false,
+        title: "이 메시지의 저장된 번역 캐시가 없습니다.",
+      };
+    }
+    if (transState.showingTranslated) {
+      return {
+        label: isModal ? "원문 보기" : "원문",
+        disabled: false,
+        active: true,
+        busy: false,
+        title: "원문으로 전환",
+      };
+    }
+    return {
+      label: isModal ? "번역 보기" : "번역",
+      disabled: false,
+      active: false,
+      busy: false,
+      title: "번역 캐시로 전환",
+    };
+  }
+
+  function applyTransButtonEl(button, transState, isModal = false) {
+    if (!button) return;
+    const desc = describeTransButton(transState, isModal);
+    button.textContent = desc.label;
+    button.disabled = desc.disabled;
+    button.classList.toggle("active", desc.active);
+    button.setAttribute("aria-pressed", String(desc.active));
+    if (desc.busy) button.setAttribute("aria-busy", "true");
+    else button.removeAttribute("aria-busy");
+    button.title = desc.title;
+  }
 
   function getByPath(root, path) {
     return path.reduce((target, key) => (target == null ? undefined : target[key]), root);
@@ -190,6 +476,7 @@
         matches.push({
           messageIndex,
           role,
+          rawRole: message?.role,
           ranges,
           count: ranges.length,
           text: textRef ? textRef.value : "",
@@ -231,6 +518,7 @@
           ...meta,
           messageIndex,
           role,
+          rawRole: message?.role,
           ranges,
           count: ranges.length,
           text: textRef.value,
@@ -342,6 +630,287 @@
     return matches;
   }
 
+  function findRangesInText(text, matcher) {
+    const ranges = [];
+    let match;
+    matcher.lastIndex = 0;
+    while ((match = matcher.exec(text)) !== null) {
+      ranges.push({
+        start: match.index,
+        end: match.index + match[0].length,
+      });
+      if (match[0].length === 0) matcher.lastIndex += 1;
+    }
+    return ranges;
+  }
+
+  function extractIndexTokens(normText) {
+    const tokens = new Set();
+    if (!normText) return tokens;
+    const parts = normText.split(/[^a-z0-9가-힣\u3040-\u30ff\u4e00-\u9fff]+/i).filter(Boolean);
+    for (const part of parts) {
+      if (part.length >= 4 && part.length <= 24) {
+        tokens.add(part);
+      } else if (part.length > 12) {
+        for (let i = 0; i + 4 <= part.length && tokens.size < 24; i += 8) {
+          tokens.add(part.slice(i, i + 4));
+        }
+      }
+      if (tokens.size >= 24) break;
+    }
+    return tokens;
+  }
+
+  async function getAllTranslationCacheEntries() {
+    if (Array.isArray(state.translationCacheEntries)) {
+      return state.translationCacheEntries;
+    }
+    if (typeof api.searchTranslationCache !== "function") {
+      throw new Error("번역 캐시 검색 API를 지원하지 않는 RisuAI 버전입니다.");
+    }
+    let raw;
+    try {
+      raw = await api.searchTranslationCache("");
+    } catch (error) {
+      throw new Error(`번역 캐시를 불러오지 못했습니다: ${error?.message || String(error)}`);
+    }
+    const entries = Array.isArray(raw)
+      ? raw.filter((item) => item && typeof item.key === "string" && item.key.length > 0 && typeof item.value === "string" && item.value.trim().length > 0)
+      : [];
+    state.translationCacheEntries = entries;
+    return entries;
+  }
+
+  function buildMatchingCacheIndex(allEntries, findText, options) {
+    const matcher = buildMatcher(findText, options);
+    if (!matcher) return null;
+
+    const list = [];
+    const byExactKey = new Map();
+    const byNormFull = new Map();
+    const byNormBody = new Map();
+    const tokenBuckets = new Map();
+
+    const pushBucket = (map, key, entry) => {
+      if (!key) return;
+      let arr = map.get(key);
+      if (!arr) {
+        arr = [];
+        map.set(key, arr);
+      }
+      arr.push(entry);
+    };
+
+    for (const raw of allEntries) {
+      const ranges = findRangesInText(raw.value, matcher);
+      if (!ranges.length) continue;
+
+      const normFull = stripHtmlAndMarkdownForMatch(raw.key, false);
+      const normBody = stripHtmlAndMarkdownForMatch(raw.key, true);
+      const entry = {
+        key: raw.key,
+        value: raw.value,
+        ranges,
+        normFull,
+        normBody,
+        len: (normBody || normFull || raw.key).length,
+      };
+      list.push(entry);
+
+      if (!byExactKey.has(raw.key)) byExactKey.set(raw.key, entry);
+      const trimmedKey = raw.key.trim();
+      if (trimmedKey && !byExactKey.has(trimmedKey)) byExactKey.set(trimmedKey, entry);
+
+      pushBucket(byNormFull, normFull, entry);
+      pushBucket(byNormBody, normBody, entry);
+
+      for (const token of extractIndexTokens(normBody || normFull)) {
+        let set = tokenBuckets.get(token);
+        if (!set) {
+          set = new Set();
+          tokenBuckets.set(token, set);
+        }
+        set.add(entry);
+      }
+    }
+
+    if (!list.length) return null;
+    return { list, byExactKey, byNormFull, byNormBody, tokenBuckets };
+  }
+
+  async function matchMessageAgainstCacheIndex(cacheIndex, text, options = {}) {
+    const rawText = String(text ?? "");
+    if (!rawText.trim() || !cacheIndex) return null;
+
+    let baseText = rawText;
+    if (options.allowCbsParse && baseText.includes("{{") && typeof api.parseRisuChat === "function") {
+      try {
+        const chatRole = options.rawRole || (options.role === "assistant" ? "char" : options.role);
+        const parsed = await api.parseRisuChat(baseText, {
+          messageIndex: options.messageIndex,
+          role: chatRole,
+          cbsConditions: { firstmsg: false, chatRole },
+          runVar: false,
+          rmVar: true,
+          processRegex: false,
+        });
+        if (typeof parsed === "string" && parsed) baseText = parsed;
+      } catch (error) {
+        console.warn("[Chat Find & Replace] 메시지 CBS 해석 건너뜀:", error);
+      }
+    }
+
+    for (const exact of [baseText, rawText, baseText.trim(), rawText.trim()]) {
+      if (exact && cacheIndex.byExactKey.has(exact)) {
+        return cacheIndex.byExactKey.get(exact);
+      }
+    }
+
+    const msgFull = stripHtmlAndMarkdownForMatch(baseText, false);
+    if (msgFull && cacheIndex.byNormFull.has(msgFull)) {
+      return cacheIndex.byNormFull.get(msgFull)[0];
+    }
+
+    const msgBody = stripHtmlAndMarkdownForMatch(baseText, true);
+    if (msgBody && cacheIndex.byNormBody.has(msgBody)) {
+      return cacheIndex.byNormBody.get(msgBody)[0];
+    }
+
+    let candidates;
+    if (cacheIndex.list.length <= 40) {
+      candidates = cacheIndex.list;
+    } else {
+      const seen = new Set();
+      for (const token of extractIndexTokens(msgBody || msgFull)) {
+        const bucket = cacheIndex.tokenBuckets.get(token);
+        if (!bucket) continue;
+        for (const entry of bucket) seen.add(entry);
+      }
+      candidates = seen;
+    }
+
+    const baseLen = (msgBody || msgFull || baseText).length;
+    let best = null;
+    for (const entry of candidates) {
+      const score = scoreTranslationCacheCandidate(baseText, entry.key);
+      if (score <= 0) continue;
+      const diff = Math.abs(entry.len - baseLen);
+      if (!best || score > best.score || (score === best.score && diff < best.diff)) {
+        best = { entry, score, diff };
+      }
+    }
+    return best ? best.entry : null;
+  }
+
+  async function collectTranslationMatchesFromMessages(messages, cacheIndex, options, meta = null, startOffset = 0) {
+    if (!cacheIndex) return [];
+    const matches = [];
+    for (let offset = 0; offset < messages.length; offset += 1) {
+      const messageIndex = startOffset + offset;
+      const message = messages[offset];
+      const role = getRole(message);
+      if (!roleAllowed(role, options)) continue;
+
+      const textRef = getMessageTextRef(message);
+      if (!textRef || !textRef.value.trim()) continue;
+
+      const hit = await matchMessageAgainstCacheIndex(cacheIndex, textRef.value, {
+        allowCbsParse: !meta,
+        messageIndex,
+        role,
+        rawRole: message?.role,
+      });
+      if (!hit) continue;
+
+      const matchObj = {
+        ...(meta || {}),
+        messageIndex,
+        role,
+        rawRole: message?.role,
+        ranges: [],
+        count: hit.ranges.length,
+        text: textRef.value,
+        matchedInTranslation: true,
+        translationText: hit.value,
+        translationRanges: hit.ranges,
+        label: meta
+          ? `${meta.characterName || "이름 없음"} · 채팅 #${(meta.chatIndex ?? 0) + 1} · 메시지 #${messageIndex + 1} - ${roleLabel(role)}`
+          : `#${messageIndex + 1} - ${roleLabel(role)}`,
+        fullKey: meta
+          ? `global:${meta.characterIndex}:${meta.chatIndex}:${messageIndex}`
+          : `current:${messageIndex}`,
+      };
+      const transKey = getMessageTransKey(matchObj);
+      state.translationStates.set(transKey, {
+        status: "found",
+        text: hit.value,
+        showingTranslated: true,
+        sourceText: textRef.value,
+      });
+      matches.push(matchObj);
+    }
+    return matches;
+  }
+
+  async function collectCurrentTranslationMatches(findText, options) {
+    if (!buildMatcher(findText, options)) return [];
+    const range = readRange();
+    if (range.error) throw new Error(range.error);
+    if (range.empty) return [];
+
+    const allEntries = await getAllTranslationCacheEntries();
+    const cacheIndex = buildMatchingCacheIndex(allEntries, findText, options);
+    if (!cacheIndex) return [];
+
+    return collectTranslationMatchesFromMessages(
+      state.messages.slice(range.startIndex, range.endIndex),
+      cacheIndex,
+      options,
+      null,
+      range.startIndex
+    );
+  }
+
+  async function collectGlobalTranslationMatches(findText, options) {
+    if (!buildMatcher(findText, options)) return [];
+    const allEntries = await getAllTranslationCacheEntries();
+    const cacheIndex = buildMatchingCacheIndex(allEntries, findText, options);
+
+    const db = await api.getDatabase(["characters"]);
+    const characters = Array.isArray(db?.characters) ? db.characters : [];
+    const matches = [];
+    let searchedChats = 0;
+
+    for (let characterIndex = 0; characterIndex < characters.length; characterIndex += 1) {
+      const character = characters[characterIndex];
+      const characterName = getCharacterName(character, characterIndex);
+      const chats = await loadChatsForCharacter(character, characterIndex);
+
+      for (let chatIndex = 0; chatIndex < chats.length; chatIndex += 1) {
+        const chat = chats[chatIndex];
+        const found = findMessageArray(chat);
+        if (!found) continue;
+
+        searchedChats += 1;
+        if (!cacheIndex) continue;
+        matches.push(
+          ...(await collectTranslationMatchesFromMessages(found.messages, cacheIndex, options, {
+            characterIndex,
+            characterName,
+            chatIndex,
+          }))
+        );
+      }
+    }
+
+    state.globalStats = {
+      characterCount: characters.length,
+      chatCount: searchedChats,
+    };
+
+    return matches;
+  }
+
   function highlightRanges(text, ranges) {
     let html = "";
     let cursor = 0;
@@ -413,6 +982,7 @@
         openFullTextModal({
           messageIndex,
           role: getRole(message),
+          rawRole: message?.role,
           text: getMessageTextRef(message)?.value ?? "",
           ranges: [],
         });
@@ -420,16 +990,154 @@
     });
   }
 
+  function syncCardTranslationView(transKey) {
+    const target = state.translationTargets.get(transKey);
+    if (!target) return;
+    const transState = getTranslationState(transKey, target.text);
+    const list = document.getElementById("matchList");
+    if (!list) return;
+    const cards = Array.from(list.querySelectorAll(".match")).filter((el) => el.dataset.transKey === transKey);
+    for (const card of cards) {
+      card.classList.toggle("translated", transState.showingTranslated);
+      const metaEl = card.querySelector(".meta");
+      if (metaEl && metaEl.dataset.baseMeta != null) {
+        metaEl.textContent = metaEl.dataset.baseMeta + (transState.showingTranslated ? " · 번역본" : "");
+      }
+      const snippet = card.querySelector(".snippet");
+      if (snippet) {
+        if (transState.showingTranslated && typeof transState.text === "string") {
+          if (target.mode === "search" && target.matchedInTranslation) {
+            const resultHtml = buildSearchExcerpt(transState.text, target.translationRanges || []);
+            const resultText = resultHtml.replace(/<[^>]+>/g, "");
+            snippet.innerHTML = resultHtml;
+            snippet.classList.toggle("folded", resultText.length > foldLimit);
+          } else {
+            snippet.textContent = transState.text;
+            snippet.classList.toggle("folded", transState.text.length > foldLimit);
+          }
+        } else if (target.mode === "search" && !target.matchedInTranslation) {
+          const resultHtml = buildSearchExcerpt(target.text, target.ranges || []);
+          const resultText = resultHtml.replace(/<[^>]+>/g, "");
+          snippet.innerHTML = resultHtml;
+          snippet.classList.toggle("folded", resultText.length > foldLimit);
+        } else {
+          const plain = target.text || "(empty)";
+          snippet.textContent = plain;
+          snippet.classList.toggle("folded", plain.length > foldLimit);
+        }
+      }
+      applyTransButtonEl(card.querySelector(".transToggle"), transState, false);
+    }
+  }
+
+  function syncFullTextModal(resetScroll = false) {
+    const match = state.viewingMatch;
+    const modal = document.getElementById("fullTextModal");
+    if (!match || !modal || !modal.open) return;
+    const transKey = getMessageTransKey(match);
+    const origText = match.text ?? "";
+    const transState = getTranslationState(transKey, origText);
+    const baseLabel = match.label || `#${match.messageIndex + 1} - ${roleLabel(match.role)}`;
+    document.getElementById("fullTextModalTitle").textContent =
+      `전체 보기 · ${baseLabel}${transState.showingTranslated ? " · 번역본" : ""}`;
+    const content = document.getElementById("fullTextModalContent");
+    if (transState.showingTranslated && typeof transState.text === "string") {
+      if (match.matchedInTranslation) {
+        content.innerHTML = highlightRanges(transState.text, match.translationRanges || []);
+      } else {
+        content.textContent = transState.text;
+      }
+    } else if (!match.matchedInTranslation) {
+      content.innerHTML = highlightRanges(origText, match.ranges || []);
+    } else {
+      content.textContent = origText;
+    }
+    applyTransButtonEl(document.getElementById("fullTextTransBtn"), transState, true);
+    const editBtn = document.getElementById("fullTextEditBtn");
+    if (editBtn) editBtn.textContent = transState.showingTranslated ? "원문 직접 수정" : "직접 수정";
+    if (resetScroll) content.scrollTop = 0;
+  }
+
+  async function toggleTranslationByKey(transKey) {
+    const target = state.translationTargets.get(transKey);
+    if (!target) return;
+    const transState = getTranslationState(transKey, target.text);
+    if (transState.status === "loading" || transState.status === "missing") return;
+
+    if (transState.status === "found") {
+      transState.showingTranslated = !transState.showingTranslated;
+      syncCardTranslationView(transKey);
+      syncFullTextModal(false);
+      return;
+    }
+
+    const sessionId = state.openSessionId;
+    transState.status = "loading";
+    syncCardTranslationView(transKey);
+    syncFullTextModal(false);
+
+    try {
+      const result = await lookupMessageTranslationCache(target.text, {
+        allowCbsParse: target.allowCbsParse,
+        messageIndex: target.messageIndex,
+        role: target.role,
+        rawRole: target.rawRole,
+      });
+      if (sessionId !== state.openSessionId) return;
+      if (state.translationStates.get(transKey) !== transState) return;
+      if (result.found) {
+        transState.status = "found";
+        transState.text = result.text;
+        transState.showingTranslated = true;
+      } else {
+        transState.status = "missing";
+        transState.text = null;
+        transState.showingTranslated = false;
+      }
+    } catch (error) {
+      console.error("[Chat Find & Replace] 번역 캐시 조회 실패:", error);
+      if (sessionId !== state.openSessionId) return;
+      if (state.translationStates.get(transKey) !== transState) return;
+      transState.status = "error";
+      transState.showingTranslated = false;
+      renderStatus(error?.message || "번역 캐시 조회에 실패했습니다.", "error");
+    }
+
+    syncCardTranslationView(transKey);
+    syncFullTextModal(false);
+  }
+
+  function bindTranslationToggles(root) {
+    root.querySelectorAll(".transToggle[data-trans-key]").forEach((button) => {
+      button.addEventListener("click", (event) => {
+        event.stopPropagation();
+        const transKey = button.dataset.transKey;
+        if (transKey) toggleTranslationByKey(transKey);
+      });
+    });
+  }
+
   function openFullTextModal(match) {
     state.viewingMatch = match;
+    const transKey = getMessageTransKey(match);
+    if (!state.translationTargets.has(transKey)) {
+      state.translationTargets.set(transKey, {
+        transKey,
+        mode: match.ranges?.length || match.matchedInTranslation ? "search" : "preview",
+        text: match.text ?? "",
+        ranges: match.ranges || [],
+        matchedInTranslation: !!match.matchedInTranslation,
+        translationRanges: match.translationRanges || [],
+        role: match.role,
+        rawRole: match.rawRole,
+        messageIndex: match.messageIndex,
+        allowCbsParse: state.scope === "current" && match.characterIndex == null,
+      });
+    }
     const modal = document.getElementById("fullTextModal");
-    const content = document.getElementById("fullTextModalContent");
-    document.getElementById("fullTextModalTitle").textContent =
-      `전체 보기 · ${match.label || `#${match.messageIndex + 1} - ${roleLabel(match.role)}`}`;
-    content.innerHTML = highlightRanges(match.text ?? "", match.ranges || []);
     document.body.classList.add("viewingFullText");
     modal.showModal();
-    content.scrollTop = 0;
+    syncFullTextModal(true);
   }
 
   function closeFullTextModal() {
@@ -579,6 +1287,7 @@
 
   function readOptions() {
     return {
+      searchTranslation: document.getElementById("searchTranslation")?.checked || false,
       useRegex: document.getElementById("useRegex").checked,
       multiline: document.getElementById("multiline").checked,
       dotAll: document.getElementById("dotAll").checked,
@@ -665,9 +1374,12 @@
     const findText = document.getElementById("findText").value;
 
     if (state.scope === "global" && !findText) {
-      title.textContent = "전체 채팅 검색";
+      const searchTrans = readOptions().searchTranslation;
+      title.textContent = searchTrans ? "전체 번역 캐시 검색" : "전체 채팅 검색";
       count.textContent = "";
-      list.innerHTML = '<div class="empty">찾을 단어를 입력하면 모든 캐릭터의 모든 채팅에서 검색합니다.</div>';
+      list.innerHTML = searchTrans
+        ? '<div class="empty">찾을 단어를 입력하면 모든 캐릭터의 모든 채팅의 번역 캐시에서 검색합니다.</div>'
+        : '<div class="empty">찾을 단어를 입력하면 모든 캐릭터의 모든 채팅에서 검색합니다.</div>';
       return;
     }
 
@@ -718,23 +1430,45 @@
         return;
       }
 
+      state.translationTargets.clear();
       list.innerHTML = rangeMessages
         .map(({ message, messageIndex, role }) => {
           const textRef = getMessageTextRef(message);
           const text = textRef ? textRef.value : "";
+          const transKey = getMessageTransKey({ messageIndex });
+          const transState = getTranslationState(transKey, text);
+          const btn = describeTransButton(transState, false);
+          const baseMeta = `#${messageIndex + 1} - ${roleLabel(role)}`;
+          const shownText = transState.showingTranslated && typeof transState.text === "string"
+            ? transState.text
+            : (text || "(empty)");
+          state.translationTargets.set(transKey, {
+            transKey,
+            mode: "preview",
+            text,
+            ranges: [],
+            role,
+            rawRole: message?.role,
+            messageIndex,
+            allowCbsParse: true,
+          });
           return `
-            <div class="match" data-chat-message="${messageIndex}">
-              <span class="meta">#${messageIndex + 1} - ${roleLabel(role)}</span>
-              ${renderSnippet(escapeHtml(text || "(empty)"), text || "(empty)")}
+            <div class="match${transState.showingTranslated ? " translated" : ""}" data-chat-message="${messageIndex}" data-trans-key="${escapeHtml(transKey)}">
+              <div class="matchHead">
+                <span class="meta" data-base-meta="${escapeHtml(baseMeta)}">${escapeHtml(baseMeta + (transState.showingTranslated ? " · 번역본" : ""))}</span>
+                <button class="transToggle${btn.active ? " active" : ""}" type="button" data-trans-key="${escapeHtml(transKey)}" aria-pressed="${btn.active}" title="${escapeHtml(btn.title)}"${btn.disabled ? " disabled" : ""}>${escapeHtml(btn.label)}</button>
+              </div>
+              ${renderSnippet(escapeHtml(shownText), shownText)}
             </div>
           `;
         })
         .join("");
       bindFoldToggles(list);
+      bindTranslationToggles(list);
       return;
     }
 
-    title.textContent = "검색 결과";
+    title.textContent = readOptions().searchTranslation ? "번역 캐시 검색 결과" : "검색 결과";
     const totalHits = state.matches.reduce((sum, match) => sum + match.count, 0);
     count.textContent =
       state.scope === "global"
@@ -746,21 +1480,57 @@
       return;
     }
 
+    state.translationTargets.clear();
     const visibleMatches = state.matches.slice(0, maxRenderedSearchResults);
-    list.innerHTML = state.matches
-      .slice(0, maxRenderedSearchResults)
+    list.innerHTML = visibleMatches
       .map((match, visibleIndex) => {
         const text = match.text ?? "";
         const active = visibleIndex === state.currentMatch ? " active" : "";
         const countLabel = match.count > 1 ? ` · ${match.count}개 일치` : "";
         const fullKey = match.fullKey || `${match.messageIndex}`;
-        const resultHtml = buildSearchExcerpt(text, match.ranges);
-        const resultText = resultHtml.replace(/<[^>]+>/g, "");
+        const transKey = getMessageTransKey(match);
+        const transState = getTranslationState(transKey, text);
+        const btn = describeTransButton(transState, false);
+        const baseMeta = `${match.label || `#${match.messageIndex + 1} - ${roleLabel(match.role)}`}${countLabel}`;
+        const showingTrans = transState.showingTranslated && typeof transState.text === "string";
+        let snippetHtml;
+        let snippetPlain;
+        if (showingTrans) {
+          if (match.matchedInTranslation) {
+            snippetHtml = buildSearchExcerpt(transState.text, match.translationRanges || []);
+            snippetPlain = snippetHtml.replace(/<[^>]+>/g, "");
+          } else {
+            snippetHtml = escapeHtml(transState.text);
+            snippetPlain = transState.text;
+          }
+        } else if (match.matchedInTranslation) {
+          snippetPlain = text || "(empty)";
+          snippetHtml = escapeHtml(snippetPlain);
+        } else {
+          snippetHtml = buildSearchExcerpt(text, match.ranges);
+          snippetPlain = snippetHtml.replace(/<[^>]+>/g, "");
+        }
+
+        state.translationTargets.set(transKey, {
+          transKey,
+          mode: "search",
+          text,
+          ranges: match.ranges || [],
+          matchedInTranslation: !!match.matchedInTranslation,
+          translationRanges: match.translationRanges || [],
+          role: match.role,
+          rawRole: match.rawRole,
+          messageIndex: match.messageIndex,
+          allowCbsParse: state.scope === "current" && match.characterIndex == null,
+        });
 
         return `
-          <div class="match${active}" data-match="${visibleIndex}">
-            <span class="meta">${escapeHtml(match.label || `#${match.messageIndex + 1} - ${roleLabel(match.role)}`)}${countLabel}</span>
-            ${renderSnippet(resultHtml, resultText, false)}
+          <div class="match${active}${showingTrans ? " translated" : ""}" data-match="${visibleIndex}" data-trans-key="${escapeHtml(transKey)}">
+            <div class="matchHead">
+              <span class="meta" data-base-meta="${escapeHtml(baseMeta)}">${escapeHtml(baseMeta + (showingTrans ? " · 번역본" : ""))}</span>
+              <button class="transToggle${btn.active ? " active" : ""}" type="button" data-trans-key="${escapeHtml(transKey)}" aria-pressed="${btn.active}" title="${escapeHtml(btn.title)}"${btn.disabled ? " disabled" : ""}>${escapeHtml(btn.label)}</button>
+            </div>
+            ${renderSnippet(snippetHtml, snippetPlain, false)}
             <button class="fullTextToggle" type="button" data-full-match="${escapeHtml(fullKey)}">더 보기</button>
           </div>
         `;
@@ -772,7 +1542,8 @@
     }
 
     list.querySelectorAll("[data-match]").forEach((button) => {
-      button.addEventListener("click", () => {
+      button.addEventListener("click", (event) => {
+        if (event.target?.closest?.(".transToggle, .fullTextToggle")) return;
         state.currentMatch = Number(button.dataset.match);
         renderMatches();
       });
@@ -788,6 +1559,7 @@
     });
 
     bindFoldToggles(list);
+    bindTranslationToggles(list);
   }
 
   async function runSearch() {
@@ -796,6 +1568,8 @@
       searchTimer = null;
     }
 
+    const runId = ++state.searchRunId;
+    const sessionId = state.openSessionId;
     const findText = document.getElementById("findText").value;
     const options = readOptions();
     if (findText) state.showAllPreview = false;
@@ -803,20 +1577,40 @@
     if (!findText) {
       state.matches = [];
       renderMatches();
-      renderStatus("찾을 단어를 입력하거나 채팅 범위를 입력하세요.");
+      renderStatus(
+        options.searchTranslation
+          ? "번역 캐시 검색 모드입니다. 찾을 번역 내용을 입력하세요. (조회 전용)"
+          : "찾을 단어를 입력하거나 채팅 범위를 입력하세요."
+      );
       return;
     }
 
     try {
-      state.matches = state.scope === "global" ? await collectGlobalMatches(findText, options) : collectMatches(findText, options);
+      if (options.searchTranslation && !Array.isArray(state.translationCacheEntries)) {
+        renderStatus("번역 캐시를 불러와 검색하는 중입니다...");
+      }
+      const nextMatches = options.searchTranslation
+        ? (state.scope === "global"
+            ? await collectGlobalTranslationMatches(findText, options)
+            : await collectCurrentTranslationMatches(findText, options))
+        : (state.scope === "global"
+            ? await collectGlobalMatches(findText, options)
+            : collectMatches(findText, options));
+      if (runId !== state.searchRunId || sessionId !== state.openSessionId) return;
+      state.matches = nextMatches;
       state.currentMatch = Math.min(state.currentMatch, Math.max(0, state.matches.length - 1));
       renderMatches();
       renderStatus(
-        state.scope === "global"
-          ? `전체 검색 완료: ${state.globalStats.characterCount}개 캐릭터, ${state.globalStats.chatCount}개 채팅을 확인했습니다.`
-          : `현재 채팅의 메시지 ${state.messages.length}개를 검색했습니다.`
+        options.searchTranslation
+          ? (state.scope === "global"
+              ? `전체 번역 캐시 검색 완료: ${state.globalStats.characterCount}개 캐릭터, ${state.globalStats.chatCount}개 채팅을 확인했습니다.`
+              : `현재 채팅의 메시지 ${state.messages.length}개를 번역 캐시 기준으로 검색했습니다.`)
+          : (state.scope === "global"
+              ? `전체 검색 완료: ${state.globalStats.characterCount}개 캐릭터, ${state.globalStats.chatCount}개 채팅을 확인했습니다.`
+              : `현재 채팅의 메시지 ${state.messages.length}개를 검색했습니다.`)
       );
     } catch (error) {
+      if (runId !== state.searchRunId || sessionId !== state.openSessionId) return;
       state.matches = [];
       renderMatches();
       renderStatus(`검색 오류: ${error.message}`, "error");
@@ -1018,6 +1812,10 @@
       const findText = document.getElementById("findText").value;
       const replaceText = document.getElementById("replaceText").value;
       const options = readOptions();
+      if (options.searchTranslation) {
+        renderStatus("번역 캐시 검색 모드에서는 바꾸기를 사용할 수 없습니다.", "error");
+        return;
+      }
       const selected = state.matches[state.currentMatch];
       // Recompute before writing: a debounced search may still show an older pattern.
       const matches = collectMatches(findText, options);
@@ -1068,6 +1866,10 @@
       const findText = document.getElementById("findText").value;
       const replaceText = document.getElementById("replaceText").value;
       const options = readOptions();
+      if (options.searchTranslation) {
+        renderStatus("번역 캐시 검색 모드에서는 바꾸기를 사용할 수 없습니다.", "error");
+        return;
+      }
 
       if (!findText) {
         renderStatus("찾을 단어를 먼저 입력하세요.", "error");
@@ -1167,6 +1969,19 @@
   function updateRegexOptions() {
     const enabled = document.getElementById("useRegex").checked;
     document.getElementById("regexOptions").hidden = !enabled;
+  }
+
+  function updateSearchTranslationMode() {
+    const enabled = !!document.getElementById("searchTranslation")?.checked;
+    document.body.dataset.searchTranslation = enabled ? "true" : "false";
+    const disabledTitle = "번역 캐시 검색 모드에서는 바꾸기를 사용할 수 없습니다. (RisuAI API v3는 번역 캐시 쓰기 미지원)";
+    for (const id of ["replaceText", "replaceCurrentBtn", "replaceAllBtn"]) {
+      const el = document.getElementById(id);
+      if (!el) continue;
+      el.disabled = enabled;
+      if (enabled) el.title = disabledTitle;
+      else el.removeAttribute("title");
+    }
   }
 
   function renderUI() {
@@ -1309,6 +2124,9 @@
         button.primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); color: var(--accent-contrast); }
         button.danger { border-color: var(--danger); color: var(--danger); background: var(--danger-soft); }
         button.danger:hover { background: var(--danger); color: #fff; }
+        button:disabled, input:disabled { opacity: 0.45; cursor: not-allowed; }
+        button:disabled:hover { border-color: var(--border-strong); color: var(--text); }
+        button.primary:disabled:hover { background: var(--accent); border-color: var(--accent); color: var(--accent-contrast); }
 
         .status {
           margin-top: 14px; min-height: 34px; padding: 10px 12px; border: 1px solid var(--border);
@@ -1332,7 +2150,17 @@
           transition: border-color 0.15s ease, box-shadow 0.15s ease;
         }
         .match.active { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+        .matchHead { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 7px; }
         .meta { display: inline-block; margin-bottom: 7px; color: var(--accent); font-size: 11.5px; font-weight: 750; letter-spacing: 0.01em; }
+        .matchHead .meta { margin-bottom: 0; min-width: 0; overflow-wrap: anywhere; }
+        .editDialogHeadActions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+        .transToggle {
+          min-height: 26px; padding: 0 10px; border: 1px solid var(--border-strong); border-radius: 999px;
+          background: transparent; color: var(--text-muted); font-size: 11.5px; font-weight: 700; flex-shrink: 0;
+        }
+        .transToggle:hover:not(:disabled) { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+        .transToggle.active { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+        .transToggle:disabled { opacity: 0.45; cursor: not-allowed; }
         .snippet {
           display: block; overflow-wrap: anywhere; white-space: pre-wrap; font-size: 13.5px;
           line-height: 1.55; font-weight: 450; color: var(--text); cursor: text; user-select: text;
@@ -1437,6 +2265,7 @@
               <button id="recentPreviewBtn">최근 20개 보기</button>
             </div>
             <div class="checks panelSection">
+              <label class="check" title="원문 대신 RisuAI 번역 캐시에서 검색합니다. (조회 전용, 바꾸기 비활성화)"><input id="searchTranslation" type="checkbox" /> 번역 캐시 검색</label>
               <label class="check currentOnly" title="바꾸기 후 잘못된 조사를 알맞게 자동 변경합니다."><input id="autoCorrectParticles" type="checkbox" /> 조사 자동 변경</label>
               <label class="check currentOnly" title="조사 변경 시 '호격(아/야)'과 '인명 접미사(-이)'를 처리합니다. 사물을 바꿀 때는 끄는 것이 좋습니다."><input id="isNameMode" type="checkbox" /> 인명 모드</label>
               <label class="check"><input id="useRegex" type="checkbox" /> 정규식 사용</label>
@@ -1466,7 +2295,10 @@
         <dialog class="editDialog fullTextDialog" id="fullTextModal" aria-labelledby="fullTextModalTitle">
           <div class="editDialogHead">
             <h2 id="fullTextModalTitle">전체 보기</h2>
-            <button class="editDialogClose" id="fullTextModalClose" type="button" aria-label="전체 보기 닫기" autofocus>×</button>
+            <div class="editDialogHeadActions">
+              <button class="transToggle" id="fullTextTransBtn" type="button" aria-pressed="false">번역 보기</button>
+              <button class="editDialogClose" id="fullTextModalClose" type="button" aria-label="전체 보기 닫기" autofocus>×</button>
+            </div>
           </div>
           <div class="fullTextBody">
             <div class="snippet fullTextContent" id="fullTextModalContent" tabindex="0"></div>
@@ -1505,6 +2337,10 @@
     document.getElementById("fullPreviewBtn").addEventListener("click", showFullPreview);
     document.getElementById("recentPreviewBtn").addEventListener("click", showRecentPreview);
     document.getElementById("fullTextModalClose").addEventListener("click", closeFullTextModal);
+    document.getElementById("fullTextTransBtn").addEventListener("click", () => {
+      if (!state.viewingMatch) return;
+      toggleTranslationByKey(getMessageTransKey(state.viewingMatch));
+    });
     document.getElementById("fullTextEditBtn").addEventListener("click", editFullTextMessage);
     document.getElementById("fullTextTopBtn").addEventListener("click", () => scrollFullText(false));
     document.getElementById("fullTextBottomBtn").addEventListener("click", () => scrollFullText(true));
@@ -1536,6 +2372,13 @@
       });
     });
 
+    document.getElementById("searchTranslation").addEventListener("change", () => {
+      updateSearchTranslationMode();
+      for (const st of state.translationStates.values()) {
+        st.showingTranslated = false;
+      }
+      runSearch();
+    });
     document.getElementById("useRegex").addEventListener("change", () => {
       updateRegexOptions();
       scheduleSearch();
@@ -1553,13 +2396,19 @@
         return;
       }
 
+      state.openSessionId += 1;
+      state.searchRunId += 1;
       state.scope = scope;
       state.matches = [];
       state.currentMatch = 0;
       state.showAllPreview = false;
+      state.translationStates.clear();
+      state.translationTargets.clear();
+      state.translationCacheEntries = null;
       const savedTheme = await api.pluginStorage.getItem("theme");
       state.theme = savedTheme === "dark" ? "dark" : "light";
       renderUI();
+      updateSearchTranslationMode();
       applyTheme();
       await api.showContainer("fullscreen");
       const count = state.scope === "current" ? await refreshChat() : 0;
