@@ -1,6 +1,6 @@
 //@name autopilot
 //@api 3.0
-//@version 1.7.2
+//@version 1.8.1
 //@display-name Autopilot
 //@update-url https://raw.githubusercontent.com/sae-chi/RisuAIPlugin/refs/heads/main/Autopilot.js
 
@@ -22,10 +22,21 @@
   const STORAGE_KEY = 'risu-autopilot:settings:v1';
   const CHAT_BUTTON_ID = 'risu-autopilot-chat-button';
   const MODE_FIXED = 'fixed';
+  const MODE_SEQUENCE = 'sequence';
   const MODE_GENERATED = 'generated';
   const MIN_TURNS = 1;
   const MAX_TURNS = 100;
   const DEFAULT_TURNS = 10;
+  const MIN_START_TURN = 1;
+  const MAX_START_TURN = 999;
+  const DEFAULT_START_TURN = 1;
+  const SEQ_DELIMITER_DIVIDER = 'divider';
+  const SEQ_DELIMITER_LINE = 'line';
+  const SEQ_OVERFLOW_SYNC = 'sync';
+  const SEQ_OVERFLOW_REPEAT = 'repeat';
+  const SEQ_OVERFLOW_LOOP = 'loop';
+  const OOC_POSITION_SUFFIX = 'suffix';
+  const OOC_POSITION_PREFIX = 'prefix';
   const MIN_CONTEXT_MESSAGES = 1;
   const MAX_CONTEXT_MESSAGES = 10;
   const DEFAULT_CONTEXT_MESSAGES = 6;
@@ -39,13 +50,26 @@
     sessionToken: 0,
     mode: MODE_FIXED,
     targetTurns: DEFAULT_TURNS,
+    startTurn: DEFAULT_START_TURN,
+    runStartTurn: DEFAULT_START_TURN,
+    runTargetTurns: DEFAULT_TURNS,
     retryCount: 0,
     message: DEFAULT_MESSAGE,
+    fixedOverrides: '',
+    sequenceText: '',
+    sequenceDelimiter: SEQ_DELIMITER_DIVIDER,
+    sequenceOverflow: SEQ_OVERFLOW_SYNC,
     instructions: DEFAULT_INSTRUCTIONS,
     contextMessageLimit: DEFAULT_CONTEXT_MESSAGES,
     includePersona: false,
+    generatedOocEnabled: false,
+    generatedOocPosition: OOC_POSITION_SUFFIX,
+    generatedOocTemplate: '',
+    generatedOocOverrides: '',
     personaContext: null,
     generatedMessage: '',
+    currentOutgoingMessage: '',
+    currentTurnContext: null,
     completedTurns: 0,
     phase: 'idle',
     status: '자동 진행 모드와 턴 수를 설정해 주세요.',
@@ -57,6 +81,7 @@
     generatedReady: false,
     generatedBlockReason: '현재 채팅을 확인하는 중입니다.',
     panelPosition: null,
+    showGuide: false,
     chatButtonPart: null,
     eventsBound: false,
   };
@@ -64,10 +89,36 @@
   let dragSession = null;
   let settingsSaveTimer = null;
 
+  function normalizeMode(value) {
+    if (value === MODE_SEQUENCE) return MODE_SEQUENCE;
+    if (value === MODE_GENERATED) return MODE_GENERATED;
+    return MODE_FIXED;
+  }
+
+  function normalizeSequenceDelimiter(value) {
+    return value === SEQ_DELIMITER_LINE ? SEQ_DELIMITER_LINE : SEQ_DELIMITER_DIVIDER;
+  }
+
+  function normalizeSequenceOverflow(value) {
+    if (value === SEQ_OVERFLOW_REPEAT) return SEQ_OVERFLOW_REPEAT;
+    if (value === SEQ_OVERFLOW_LOOP) return SEQ_OVERFLOW_LOOP;
+    return SEQ_OVERFLOW_SYNC;
+  }
+
+  function normalizeOocPosition(value) {
+    return value === OOC_POSITION_PREFIX ? OOC_POSITION_PREFIX : OOC_POSITION_SUFFIX;
+  }
+
   function clampTurnCount(value) {
     const number = Number.parseInt(String(value), 10);
     if (!Number.isFinite(number)) return DEFAULT_TURNS;
     return Math.min(MAX_TURNS, Math.max(MIN_TURNS, number));
+  }
+
+  function clampStartTurn(value) {
+    const number = Number.parseInt(String(value), 10);
+    if (!Number.isFinite(number)) return DEFAULT_START_TURN;
+    return Math.min(MAX_START_TURN, Math.max(MIN_START_TURN, number));
   }
 
   function clampRetryCount(value) {
@@ -79,6 +130,243 @@
     const number = Number.parseInt(String(value), 10);
     if (!Number.isFinite(number)) return DEFAULT_CONTEXT_MESSAGES;
     return Math.min(MAX_CONTEXT_MESSAGES, Math.max(MIN_CONTEXT_MESSAGES, number));
+  }
+
+  function buildTurnContext(stepIndex, startTurn, targetTurns) {
+    const safeStart = clampStartTurn(startTurn);
+    const safeSteps = Math.max(1, Number.parseInt(String(targetTurns), 10) || 1);
+    const safeIndex = Math.max(0, Number.parseInt(String(stepIndex), 10) || 0);
+    const turn = safeStart + safeIndex;
+    const total = safeStart - 1 + safeSteps;
+    return {
+      turn,
+      total,
+      left: Math.max(0, total - turn),
+      step: safeIndex + 1,
+      steps: safeSteps,
+    };
+  }
+
+  function resolveTurnTemplate(template, ctx) {
+    const source = String(template ?? '');
+    if (!source || !ctx) return source;
+    const map = {
+      turn: String(ctx.turn),
+      total: String(ctx.total),
+      left: String(ctx.left),
+      remaining: String(ctx.left),
+      step: String(ctx.step),
+      steps: String(ctx.steps),
+    };
+    return source.replace(/\{(turn|total|left|remaining|step|steps)\}/g, (match, key, offset, full) => {
+      const prev = offset > 0 ? full[offset - 1] : '';
+      const next = full[offset + match.length] || '';
+      if (prev === '{' && next === '}') return match;
+      return map[key] ?? match;
+    });
+  }
+
+  function parseSequenceMessages(rawText, delimiter) {
+    const normalized = String(rawText ?? '').replace(/\r\n?/g, '\n');
+    if (!normalized.trim()) return [];
+    const parts = normalizeSequenceDelimiter(delimiter) === SEQ_DELIMITER_LINE
+      ? normalized.split('\n')
+      : normalized.split(/^[ \t]*---[ \t]*$/m);
+    return parts.map((item) => item.trim()).filter(Boolean);
+  }
+
+  function parseTurnSelectorPart(part) {
+    const token = String(part || '').trim().toLowerCase();
+    if (!token) return null;
+    if (token === 'last' || token === '마지막') {
+      return { type: 'last', label: '마지막턴' };
+    }
+    const rangeMatch = token.match(/^(\d+)\s*[-~]\s*(\d+)$/);
+    if (rangeMatch) {
+      const start = Number.parseInt(rangeMatch[1], 10);
+      const end = Number.parseInt(rangeMatch[2], 10);
+      if (!Number.isFinite(start) || !Number.isFinite(end) || start < 1 || end < 1) return null;
+      const min = Math.min(start, end);
+      const max = Math.max(start, end);
+      return { type: 'range', start: min, end: max, label: `${min}~${max}턴` };
+    }
+    if (/^\d+$/.test(token)) {
+      const turn = Number.parseInt(token, 10);
+      if (!Number.isFinite(turn) || turn < 1) return null;
+      return { type: 'single', turn, label: `${turn}턴` };
+    }
+    return null;
+  }
+
+  function parseTurnOverrides(rawText) {
+    const text = String(rawText ?? '').replace(/\r\n?/g, '\n');
+    const rules = [];
+    const invalidLines = [];
+    if (!text.trim()) return { rules, invalidLines };
+
+    const headerPattern = /^\s*((?:last|마지막|\d+(?:\s*[-~]\s*\d+)?)(?:\s*,\s*(?:last|마지막|\d+(?:\s*[-~]\s*\d+)?))*)\s*(=:|=>|:)\s*(.*)$/i;
+    const lines = text.split('\n');
+    let currentRule = null;
+
+    for (let index = 0; index < lines.length; index += 1) {
+      const line = lines[index];
+      const match = line.match(headerPattern);
+      if (match) {
+        const selectors = match[1]
+          .split(',')
+          .map(parseTurnSelectorPart)
+          .filter(Boolean);
+        if (selectors.length === 0) {
+          invalidLines.push({ lineNumber: index + 1, text: line.trim() });
+          currentRule = null;
+          continue;
+        }
+        currentRule = {
+          selectors,
+          action: match[2] === ':' ? 'append' : 'replace',
+          lines: [match[3] || ''],
+        };
+        rules.push(currentRule);
+      } else if (currentRule) {
+        currentRule.lines.push(line);
+      } else if (line.trim()) {
+        invalidLines.push({ lineNumber: index + 1, text: line.trim() });
+      }
+    }
+
+    const validRules = [];
+    for (const rule of rules) {
+      const template = rule.lines.join('\n').trim();
+      if (!template) continue;
+      validRules.push({
+        selectors: rule.selectors,
+        action: rule.action,
+        template,
+      });
+    }
+    return { rules: validRules, invalidLines };
+  }
+
+  function matchesTurnSelectors(selectors, ctx) {
+    return selectors.some((selector) => {
+      if (selector.type === 'last') return ctx.turn === ctx.total;
+      if (selector.type === 'single') return ctx.turn === selector.turn;
+      if (selector.type === 'range') return ctx.turn >= selector.start && ctx.turn <= selector.end;
+      return false;
+    });
+  }
+
+  function resolveTextWithOverrides(baseTemplate, overridesText, ctx) {
+    let result = resolveTurnTemplate(baseTemplate, ctx).trim();
+    const { rules } = parseTurnOverrides(overridesText);
+    for (const rule of rules) {
+      if (!matchesTurnSelectors(rule.selectors, ctx)) continue;
+      const ruleText = resolveTurnTemplate(rule.template, ctx).trim();
+      if (!ruleText) continue;
+      if (rule.action === 'replace') {
+        result = ruleText;
+      } else {
+        result = result ? `${result}\n${ruleText}` : ruleText;
+      }
+    }
+    return result;
+  }
+
+  function getEffectiveTurnPlan() {
+    const startTurn = clampStartTurn(state.startTurn);
+    if (state.mode === MODE_SEQUENCE) {
+      const items = parseSequenceMessages(state.sequenceText, state.sequenceDelimiter);
+      if (state.sequenceOverflow === SEQ_OVERFLOW_SYNC) {
+        const remaining = Math.max(0, items.length - (startTurn - 1));
+        const targetTurns = Math.min(MAX_TURNS, remaining);
+        return {
+          startTurn,
+          targetTurns,
+          totalTurn: targetTurns > 0 ? startTurn - 1 + targetTurns : items.length,
+          sequenceItems: items,
+          truncatedByMaxTurns: remaining > MAX_TURNS,
+          startOutOfRange: items.length > 0 && startTurn > items.length,
+        };
+      }
+      const targetTurns = clampTurnCount(state.targetTurns);
+      return {
+        startTurn,
+        targetTurns,
+        totalTurn: startTurn - 1 + targetTurns,
+        sequenceItems: items,
+        truncatedByMaxTurns: false,
+        startOutOfRange: false,
+      };
+    }
+
+    const targetTurns = clampTurnCount(state.targetTurns);
+    return {
+      startTurn,
+      targetTurns,
+      totalTurn: startTurn - 1 + targetTurns,
+      sequenceItems: [],
+      truncatedByMaxTurns: false,
+      startOutOfRange: false,
+    };
+  }
+
+  function resolveSequenceItemForTurn(items, turn, overflowMode) {
+    if (!Array.isArray(items) || items.length === 0) return '';
+    const zeroIndex = Math.max(0, turn - 1);
+    if (overflowMode === SEQ_OVERFLOW_LOOP) {
+      return items[zeroIndex % items.length] || '';
+    }
+    if (overflowMode === SEQ_OVERFLOW_REPEAT) {
+      return items[Math.min(zeroIndex, items.length - 1)] || '';
+    }
+    return items[zeroIndex] || '';
+  }
+
+  function resolveOutgoingForNonGenerated(ctx, sequenceItems) {
+    if (state.mode === MODE_SEQUENCE) {
+      const rawItem = resolveSequenceItemForTurn(
+        sequenceItems,
+        ctx.turn,
+        state.sequenceOverflow,
+      );
+      return resolveTurnTemplate(rawItem, ctx).trim();
+    }
+    return resolveTextWithOverrides(state.message, state.fixedOverrides, ctx);
+  }
+
+  function attachGeneratedOoc(generatedText, ctx) {
+    const body = String(generatedText ?? '').trim();
+    if (!state.generatedOocEnabled) return body;
+    const oocText = resolveTextWithOverrides(
+      state.generatedOocTemplate,
+      state.generatedOocOverrides,
+      ctx,
+    );
+    if (!oocText) return body;
+    if (!body) return oocText;
+    return state.generatedOocPosition === OOC_POSITION_PREFIX
+      ? `${oocText}\n\n${body}`
+      : `${body}\n\n${oocText}`;
+  }
+
+  function modeLabel(mode = state.mode) {
+    if (mode === MODE_SEQUENCE) return '순차 메시지';
+    if (mode === MODE_GENERATED) return 'AI 자동 응답';
+    return '고정 메시지';
+  }
+
+  function getResumeInfo() {
+    if (state.running) return null;
+    if (state.phase !== 'stopped' && state.phase !== 'error') return null;
+    const remaining = state.runTargetTurns - state.completedTurns;
+    if (state.completedTurns <= 0 || remaining <= 0) return null;
+    const nextStartTurn = state.runStartTurn + state.completedTurns;
+    if (nextStartTurn > MAX_START_TURN) return null;
+    return {
+      nextStartTurn,
+      remainingTurns: Math.min(MAX_TURNS, remaining),
+      totalTurn: state.runStartTurn - 1 + state.runTargetTurns,
+    };
   }
 
   function errorMessage(error) {
@@ -234,12 +522,39 @@
     const retryInput = document.getElementById('autopilot-retries');
     if (retryInput) state.retryCount = clampRetryCount(retryInput.value);
     const turnInput = document.getElementById('autopilot-turns');
+    const startTurnInput = document.getElementById('autopilot-start-turn');
     const messageInput = document.getElementById('autopilot-message');
+    const fixedOverridesInput = document.getElementById('autopilot-fixed-overrides');
+    const sequenceTextInput = document.getElementById('autopilot-sequence-text');
+    const sequenceDelimiterInput = document.getElementById('autopilot-sequence-delimiter');
+    const sequenceOverflowInput = document.getElementById('autopilot-sequence-overflow');
     const instructionsInput = document.getElementById('autopilot-instructions');
     const contextMessagesInput = document.getElementById('autopilot-context-messages');
     const includePersonaInput = document.getElementById('autopilot-include-persona');
-    if (turnInput) state.targetTurns = clampTurnCount(turnInput.value);
+    const generatedOocEnabledInput = document.getElementById('autopilot-generated-ooc-enabled');
+    const generatedOocPositionInput = document.getElementById('autopilot-generated-ooc-position');
+    const generatedOocTemplateInput = document.getElementById('autopilot-generated-ooc-template');
+    const generatedOocOverridesInput = document.getElementById('autopilot-generated-ooc-overrides');
+
+    if (turnInput && !turnInput.disabled) {
+      state.targetTurns = clampTurnCount(turnInput.value);
+    }
+    if (startTurnInput) {
+      state.startTurn = clampStartTurn(startTurnInput.value);
+    }
     if (messageInput) state.message = String(messageInput.value ?? state.message);
+    if (fixedOverridesInput) {
+      state.fixedOverrides = String(fixedOverridesInput.value ?? state.fixedOverrides);
+    }
+    if (sequenceTextInput) {
+      state.sequenceText = String(sequenceTextInput.value ?? state.sequenceText);
+    }
+    if (sequenceDelimiterInput) {
+      state.sequenceDelimiter = normalizeSequenceDelimiter(sequenceDelimiterInput.value);
+    }
+    if (sequenceOverflowInput) {
+      state.sequenceOverflow = normalizeSequenceOverflow(sequenceOverflowInput.value);
+    }
     if (instructionsInput) {
       state.instructions = String(instructionsInput.value ?? state.instructions);
     }
@@ -249,6 +564,22 @@
     if (includePersonaInput) {
       state.includePersona = includePersonaInput.checked === true;
     }
+    if (generatedOocEnabledInput) {
+      state.generatedOocEnabled = generatedOocEnabledInput.checked === true;
+    }
+    if (generatedOocPositionInput) {
+      state.generatedOocPosition = normalizeOocPosition(generatedOocPositionInput.value);
+    }
+    if (generatedOocTemplateInput) {
+      state.generatedOocTemplate = String(
+        generatedOocTemplateInput.value ?? state.generatedOocTemplate,
+      );
+    }
+    if (generatedOocOverridesInput) {
+      state.generatedOocOverrides = String(
+        generatedOocOverridesInput.value ?? state.generatedOocOverrides,
+      );
+    }
   }
 
   async function loadSettings() {
@@ -257,16 +588,33 @@
       if (!raw) return;
       const parsed = JSON.parse(raw);
       state.targetTurns = clampTurnCount(parsed?.turns);
+      state.startTurn = clampStartTurn(parsed?.startTurn);
       state.retryCount = clampRetryCount(parsed?.retries);
       state.contextMessageLimit = clampContextMessageCount(parsed?.contextMessages);
-      state.mode = parsed?.mode === MODE_GENERATED ? MODE_GENERATED : MODE_FIXED;
-      if (typeof parsed?.message === 'string' && parsed.message.trim()) {
+      state.mode = normalizeMode(parsed?.mode);
+      if (typeof parsed?.fixedOverrides === 'string') {
+        state.fixedOverrides = parsed.fixedOverrides;
+      }
+      if (typeof parsed?.message === 'string' && (parsed.message.trim() || state.fixedOverrides.trim())) {
         state.message = parsed.message;
       }
+      if (typeof parsed?.sequenceText === 'string') {
+        state.sequenceText = parsed.sequenceText;
+      }
+      state.sequenceDelimiter = normalizeSequenceDelimiter(parsed?.sequenceDelimiter);
+      state.sequenceOverflow = normalizeSequenceOverflow(parsed?.sequenceOverflow);
       if (typeof parsed?.instructions === 'string') {
         state.instructions = parsed.instructions;
       }
       state.includePersona = parsed?.includePersona === true;
+      state.generatedOocEnabled = parsed?.generatedOocEnabled === true;
+      state.generatedOocPosition = normalizeOocPosition(parsed?.generatedOocPosition);
+      if (typeof parsed?.generatedOocTemplate === 'string') {
+        state.generatedOocTemplate = parsed.generatedOocTemplate;
+      }
+      if (typeof parsed?.generatedOocOverrides === 'string') {
+        state.generatedOocOverrides = parsed.generatedOocOverrides;
+      }
     } catch (error) {
       console.warn('[Autopilot] 설정을 불러오지 못했습니다.', error);
     }
@@ -276,20 +624,29 @@
     try {
       await api.pluginStorage.setItem(STORAGE_KEY, JSON.stringify({
         turns: state.targetTurns,
+        startTurn: state.startTurn,
         retries: state.retryCount,
         mode: state.mode,
         message: state.message,
+        fixedOverrides: state.fixedOverrides,
+        sequenceText: state.sequenceText,
+        sequenceDelimiter: state.sequenceDelimiter,
+        sequenceOverflow: state.sequenceOverflow,
         instructions: state.instructions,
         contextMessages: state.contextMessageLimit,
         includePersona: state.includePersona,
+        generatedOocEnabled: state.generatedOocEnabled,
+        generatedOocPosition: state.generatedOocPosition,
+        generatedOocTemplate: state.generatedOocTemplate,
+        generatedOocOverrides: state.generatedOocOverrides,
       }));
     } catch (error) {
       console.warn('[Autopilot] 설정을 저장하지 못했습니다.', error);
     }
   }
 
-  function scheduleSettingsSave() {
-    syncFormStateFromDOM();
+  function scheduleSettingsSave(shouldSync = true) {
+    if (shouldSync) syncFormStateFromDOM();
     if (settingsSaveTimer !== null) clearTimeout(settingsSaveTimer);
     settingsSaveTimer = setTimeout(() => {
       settingsSaveTimer = null;
@@ -308,6 +665,7 @@
 
   async function closeUI() {
     await flushSettingsSave();
+    state.showGuide = false;
     await api.hideContainer();
   }
 
@@ -351,7 +709,7 @@
         color: #f6f2ff;
         background: transparent !important;
       }
-      button, input, textarea { font: inherit; }
+      button, input, textarea, select { font: inherit; }
       button { cursor: pointer; }
       .app {
         min-height: 100vh;
@@ -364,8 +722,11 @@
         position: fixed;
         top: 50%;
         left: 50%;
+        display: flex;
+        flex-direction: column;
         width: min(560px, 100%);
         max-height: calc(100vh - 32px);
+        padding-bottom: 14px;
         border: 1px solid rgba(255, 255, 255, .12);
         border-radius: 24px;
         overflow: hidden;
@@ -374,6 +735,7 @@
         transform: translate(-50%, -50%);
       }
       .header {
+        flex: 0 0 auto;
         display: flex;
         align-items: center;
         justify-content: space-between;
@@ -393,17 +755,90 @@
         text-transform: uppercase;
       }
       h1 { margin: 0; font-size: 24px; letter-spacing: -.03em; }
+      .header-actions {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        flex: 0 0 auto;
+      }
       .icon-button {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
         width: 38px;
         height: 38px;
         border: 1px solid rgba(255, 255, 255, .12);
         border-radius: 12px;
         color: #eee8ff;
         background: rgba(255, 255, 255, .06);
+        font-size: 16px;
+        font-weight: 800;
+      }
+      .icon-button:hover {
+        border-color: rgba(255, 255, 255, .24);
+        background: rgba(255, 255, 255, .11);
+      }
+      .icon-button.active {
+        border-color: rgba(180, 158, 255, .48);
+        color: #fff;
+        background: rgba(140, 104, 255, .28);
+        box-shadow: 0 0 0 3px rgba(157, 124, 255, .14);
+      }
+      .guide {
+        display: grid;
+        gap: 12px;
+      }
+      .guide-intro {
+        margin: 0 0 4px;
+        color: #c8c0da;
+        font-size: 13px;
+        line-height: 1.55;
+      }
+      .guide-card {
+        padding: 14px 15px;
+        border: 1px solid rgba(255, 255, 255, .09);
+        border-radius: 16px;
+        background: rgba(255, 255, 255, .04);
+      }
+      .guide-card h2 {
+        margin: 0 0 8px;
+        color: #e4dcff;
+        font-size: 14px;
+        font-weight: 850;
+      }
+      .guide-list {
+        margin: 0;
+        padding-left: 18px;
+        color: #d6cfe8;
+        font-size: 13px;
+        line-height: 1.6;
+      }
+      .guide-list li + li { margin-top: 4px; }
+      .guide-list strong { color: #f6f2ff; }
+      .guide-example {
+        margin: 10px 0 0;
+        padding: 10px 12px;
+        border: 1px solid rgba(157, 124, 255, .18);
+        border-radius: 12px;
+        color: #e6deff;
+        background: rgba(7, 6, 12, .5);
+        font-family: "SFMono-Regular", Consolas, monospace;
+        font-size: 12px;
+        line-height: 1.55;
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+      }
+      .guide-tip {
+        margin: 8px 0 0;
+        color: #a9a0be;
+        font-size: 12px;
+        line-height: 1.5;
       }
       .content {
-        max-height: calc(100vh - 102px);
-        padding: 8px 24px 24px;
+        flex: 1 1 auto;
+        min-height: 0;
+        margin-right: 6px;
+        padding: 8px 18px 14px 24px;
         overflow-y: auto;
       }
       .context {
@@ -436,7 +871,7 @@
       }
       .tabs {
         display: grid;
-        grid-template-columns: 1fr 1fr;
+        grid-template-columns: repeat(3, 1fr);
         gap: 6px;
         margin-bottom: 18px;
         padding: 5px;
@@ -446,10 +881,12 @@
       }
       .tab {
         min-height: 42px;
+        padding: 0 8px;
         border: 0;
         border-radius: 11px;
         color: #9f97b1;
         background: transparent;
+        font-size: 13px;
         font-weight: 800;
       }
       .tab.active {
@@ -495,6 +932,11 @@
         overflow-wrap: anywhere;
       }
       .field { margin-bottom: 16px; }
+      .field-row {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 10px;
+      }
       .field label {
         display: flex;
         align-items: center;
@@ -504,7 +946,7 @@
         font-weight: 800;
       }
       .hint { color: #938aa6; font-size: 12px; font-weight: 500; }
-      input[type="number"], textarea {
+      input[type="number"], textarea, select {
         width: 100%;
         border: 1px solid rgba(255, 255, 255, .13);
         border-radius: 14px;
@@ -512,7 +954,12 @@
         color: #fff;
         background: rgba(7, 6, 12, .5);
       }
-      input[type="number"] { height: 50px; padding: 0 15px; }
+      input[type="number"], select { height: 48px; padding: 0 14px; }
+      select option { background: #181426; color: #f6f2ff; }
+      input:disabled, textarea:disabled, select:disabled {
+        opacity: .56;
+        cursor: not-allowed;
+      }
       textarea {
         min-height: 104px;
         padding: 13px 15px;
@@ -520,9 +967,123 @@
         resize: vertical;
       }
       #autopilot-instructions { min-height: 150px; }
-      input[type="number"]:focus, textarea:focus {
+      #autopilot-sequence-text { min-height: 160px; }
+      #autopilot-fixed-overrides, #autopilot-generated-ooc-overrides { min-height: 92px; }
+      input[type="number"]:focus, textarea:focus, select:focus {
         border-color: #9d7cff;
         box-shadow: 0 0 0 3px rgba(157, 124, 255, .14);
+      }
+      .token-bar {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 6px;
+        margin-top: 8px;
+      }
+      .token-bar-label {
+        color: #938aa6;
+        font-size: 11px;
+        font-weight: 700;
+      }
+      .token-chip {
+        padding: 4px 8px;
+        border: 1px solid rgba(157, 124, 255, .28);
+        border-radius: 8px;
+        color: #d8ccff;
+        background: rgba(140, 104, 255, .12);
+        font-family: "SFMono-Regular", Consolas, monospace;
+        font-size: 12px;
+        font-weight: 700;
+      }
+      .token-chip:hover {
+        border-color: rgba(180, 158, 255, .5);
+        background: rgba(140, 104, 255, .24);
+      }
+      .turn-summary {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        margin: -6px 0 16px;
+        padding: 10px 13px;
+        border: 1px solid rgba(157, 124, 255, .16);
+        border-radius: 13px;
+        color: #d7cef0;
+        background: rgba(140, 104, 255, .07);
+        font-size: 12px;
+        line-height: 1.45;
+      }
+      .mini-button {
+        flex: 0 0 auto;
+        padding: 5px 10px;
+        border: 1px solid rgba(255, 255, 255, .14);
+        border-radius: 9px;
+        color: #efe9ff;
+        background: rgba(255, 255, 255, .07);
+        font-size: 12px;
+        font-weight: 750;
+      }
+      .mini-button:hover { background: rgba(255, 255, 255, .13); }
+      .preview-box {
+        margin: 0 0 16px;
+        padding: 12px 14px;
+        border: 1px solid rgba(255, 255, 255, .09);
+        border-radius: 15px;
+        background: rgba(255, 255, 255, .035);
+        font-size: 12px;
+        line-height: 1.5;
+      }
+      .preview-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        margin-bottom: 8px;
+        color: #bfb5d6;
+        font-weight: 800;
+      }
+      .preview-list { display: grid; gap: 6px; }
+      .preview-item {
+        display: grid;
+        gap: 2px;
+        padding: 7px 10px;
+        border-radius: 10px;
+        background: rgba(7, 6, 12, .42);
+      }
+      .preview-turn {
+        color: #b7a2ff;
+        font-size: 11px;
+        font-weight: 800;
+      }
+      .preview-body {
+        color: #ece6fb;
+        font-family: "SFMono-Regular", Consolas, monospace;
+        font-size: 12px;
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+      }
+      .preview-warn {
+        margin-top: 8px;
+        padding: 8px 10px;
+        border: 1px solid rgba(255, 190, 88, .26);
+        border-radius: 10px;
+        color: #ffe7bd;
+        background: rgba(132, 84, 22, .18);
+      }
+      .ooc-fields.inactive { opacity: .52; }
+      .resume-banner {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        margin: 0 0 16px;
+        padding: 12px 14px;
+        border: 1px solid rgba(80, 206, 216, .24);
+        border-radius: 15px;
+        color: #d6f7f9;
+        background: rgba(30, 112, 119, .16);
+        font-size: 13px;
+        line-height: 1.45;
       }
       .settings-fold {
         margin: 0 0 16px;
@@ -688,12 +1249,14 @@
           left: auto;
           max-height: none;
           min-height: 100vh;
+          padding-bottom: 0;
           border-radius: 0;
           transform: none;
         }
         .header { padding: 20px 18px 14px; cursor: default; }
-        .content { max-height: none; padding: 8px 18px 22px; }
-        .context { grid-template-columns: 1fr; }
+        .content { margin-right: 0; padding: 8px 18px 24px; overflow-y: visible; }
+        .context, .field-row { grid-template-columns: 1fr; }
+        .resume-banner, .turn-summary { flex-direction: column; align-items: flex-start; }
       }
     `;
     document.head.appendChild(style);
@@ -776,12 +1339,204 @@
     document.querySelector('.panel')?.classList.remove('dragging');
   }
 
+  function truncatePreview(text, maxLength = 160) {
+    const value = String(text ?? '');
+    if (value.length <= maxLength) return value;
+    return `${value.slice(0, maxLength)}…`;
+  }
+
+  function renderTokenBar(targetId) {
+    return `
+      <div class="token-bar">
+        <span class="token-bar-label">치환 변수:</span>
+        <button class="token-chip" type="button" data-action="insert-token" data-target="${targetId}" data-token="{turn}">{turn}</button>
+        <button class="token-chip" type="button" data-action="insert-token" data-target="${targetId}" data-token="{total}">{total}</button>
+        <button class="token-chip" type="button" data-action="insert-token" data-target="${targetId}" data-token="{left}">{left}</button>
+        <span class="hint">CBS({{...}})는 그대로 유지</span>
+      </div>
+    `;
+  }
+
+  function buildSampleSteps(targetTurns) {
+    if (targetTurns <= 0) return [];
+    if (targetTurns === 1) return [0];
+    if (targetTurns === 2) return [0, 1];
+    return [0, 1, targetTurns - 1];
+  }
+
+  function buildTurnSummaryHTML(plan) {
+    const startTurn = plan.startTurn;
+    const resetButton = startTurn > DEFAULT_START_TURN
+      ? '<button class="mini-button" type="button" data-action="reset-start-turn">1턴으로 초기화</button>'
+      : '';
+    if (plan.targetTurns <= 0) {
+      return `
+        <span>실행할 턴이 없습니다. 순차 메시지 또는 시작 턴 번호를 확인해 주세요.</span>
+        ${resetButton}
+      `;
+    }
+    const endTurn = plan.totalTurn;
+    const rangeCopy = startTurn === endTurn
+      ? `진행 범위: ${startTurn}턴 (총 1턴 실행 · {turn}=${startTurn}, {total}=${endTurn})`
+      : `진행 범위: ${startTurn}~${endTurn}턴 (총 ${plan.targetTurns}턴 실행 · {turn}=${startTurn}..${endTurn}, {total}=${endTurn})`;
+    return `
+      <span>${escapeHTML(rangeCopy)}</span>
+      ${resetButton}
+    `;
+  }
+
+  function buildFixedPreviewHTML(plan) {
+    const parsedOverrides = parseTurnOverrides(state.fixedOverrides);
+    const steps = buildSampleSteps(plan.targetTurns);
+    const itemsHTML = steps.map((stepIndex) => {
+      const ctx = buildTurnContext(stepIndex, plan.startTurn, plan.targetTurns);
+      const resolved = resolveTextWithOverrides(state.message, state.fixedOverrides, ctx);
+      return `
+        <div class="preview-item">
+          <span class="preview-turn">${ctx.turn}/${ctx.total}턴${ctx.left === 0 ? ' (마지막)' : ''}</span>
+          <span class="preview-body">${escapeHTML(truncatePreview(resolved || '(비어 있음)'))}</span>
+        </div>
+      `;
+    }).join('');
+    const warnings = [];
+    if (parsedOverrides.invalidLines.length > 0) {
+      const first = parsedOverrides.invalidLines[0];
+      warnings.push(`별도 지시 ${first.lineNumber}번째 줄 형식 오류: "${first.text}"`);
+    }
+    return `
+      <div class="preview-head">
+        <span>전송 미리보기</span>
+        <span class="hint">별도 지시 ${parsedOverrides.rules.length}개</span>
+      </div>
+      <div class="preview-list">${itemsHTML}</div>
+      ${warnings.length ? `<div class="preview-warn">${escapeHTML(warnings.join('\n'))}</div>` : ''}
+    `;
+  }
+
+  function buildSequencePreviewHTML(plan) {
+    const count = plan.sequenceItems.length;
+    const steps = buildSampleSteps(plan.targetTurns);
+    const itemsHTML = steps.map((stepIndex) => {
+      const ctx = buildTurnContext(stepIndex, plan.startTurn, plan.targetTurns);
+      const resolved = resolveOutgoingForNonGenerated(ctx, plan.sequenceItems);
+      return `
+        <div class="preview-item">
+          <span class="preview-turn">${ctx.turn}/${ctx.total}턴${ctx.left === 0 ? ' (마지막)' : ''}</span>
+          <span class="preview-body">${escapeHTML(truncatePreview(resolved || '(비어 있음)'))}</span>
+        </div>
+      `;
+    }).join('');
+    const warnings = [];
+    if (count === 0) {
+      warnings.push('인식된 순차 메시지가 없습니다. 턴별 메시지를 입력해 주세요.');
+    } else if (plan.startOutOfRange) {
+      warnings.push(`시작 턴 번호(${plan.startTurn})가 등록된 메시지 수(${count}개)보다 큽니다.`);
+    } else if (plan.truncatedByMaxTurns) {
+      warnings.push(`1회 실행은 최대 ${MAX_TURNS}턴까지 지원됩니다. 이후에는 시작 턴 번호를 ${plan.startTurn + MAX_TURNS}로 이어서 실행할 수 있습니다.`);
+    }
+    return `
+      <div class="preview-head">
+        <span>순차 메시지 미리보기</span>
+        <span class="hint">인식된 메시지 ${count}개</span>
+      </div>
+      ${itemsHTML ? `<div class="preview-list">${itemsHTML}</div>` : ''}
+      ${warnings.length ? `<div class="preview-warn">${escapeHTML(warnings.join('\n'))}</div>` : ''}
+    `;
+  }
+
+  function buildOocPreviewHTML(plan) {
+    const parsedOverrides = parseTurnOverrides(state.generatedOocOverrides);
+    const warnings = [];
+    if (parsedOverrides.invalidLines.length > 0) {
+      const first = parsedOverrides.invalidLines[0];
+      warnings.push(`별도 OOC ${first.lineNumber}번째 줄 형식 오류: "${first.text}"`);
+    }
+    if (!state.generatedOocEnabled) {
+      return `
+        <div class="preview-head">
+          <span>턴별 OOC 미리보기</span>
+          <span class="hint">비활성화됨</span>
+        </div>
+        <span class="hint">체크박스를 켜면 보조모델이 만든 메시지 ${state.generatedOocPosition === OOC_POSITION_PREFIX ? '앞' : '뒤'}에 자동으로 붙습니다.</span>
+      `;
+    }
+    const steps = buildSampleSteps(plan.targetTurns);
+    const itemsHTML = steps.map((stepIndex) => {
+      const ctx = buildTurnContext(stepIndex, plan.startTurn, plan.targetTurns);
+      const oocText = resolveTextWithOverrides(
+        state.generatedOocTemplate,
+        state.generatedOocOverrides,
+        ctx,
+      );
+      return `
+        <div class="preview-item">
+          <span class="preview-turn">${ctx.turn}/${ctx.total}턴 (${state.generatedOocPosition === OOC_POSITION_PREFIX ? '앞에 부착' : '뒤에 부착'})</span>
+          <span class="preview-body">${escapeHTML(truncatePreview(oocText || '(부착 없음 · 생성 메시지만 전송)'))}</span>
+        </div>
+      `;
+    }).join('');
+    return `
+      <div class="preview-head">
+        <span>턴별 OOC 미리보기</span>
+        <span class="hint">별도 규칙 ${parsedOverrides.rules.length}개</span>
+      </div>
+      <div class="preview-list">${itemsHTML}</div>
+      ${warnings.length ? `<div class="preview-warn">${escapeHTML(warnings.join('\n'))}</div>` : ''}
+    `;
+  }
+
+  function updateLivePreviews() {
+    if (state.running) return;
+    syncFormStateFromDOM();
+    const plan = getEffectiveTurnPlan();
+
+    const turnInput = document.getElementById('autopilot-turns');
+    const turnHint = document.getElementById('autopilot-turns-hint');
+    if (turnInput) {
+      const syncSequenceTurns = state.mode === MODE_SEQUENCE
+        && state.sequenceOverflow === SEQ_OVERFLOW_SYNC;
+      turnInput.disabled = syncSequenceTurns;
+      if (syncSequenceTurns) {
+        turnInput.value = String(plan.targetTurns);
+      } else if (document.activeElement !== turnInput) {
+        turnInput.value = String(state.targetTurns);
+      }
+      if (turnHint) {
+        turnHint.textContent = syncSequenceTurns
+          ? '순차 메시지 수에 자동 맞춤'
+          : `${MIN_TURNS}–${MAX_TURNS}턴`;
+      }
+    }
+
+    const turnSummary = document.getElementById('autopilot-turn-summary');
+    if (turnSummary) turnSummary.innerHTML = buildTurnSummaryHTML(plan);
+
+    const fixedPreview = document.getElementById('autopilot-fixed-preview');
+    if (fixedPreview) fixedPreview.innerHTML = buildFixedPreviewHTML(plan);
+
+    const sequencePreview = document.getElementById('autopilot-sequence-preview');
+    if (sequencePreview) sequencePreview.innerHTML = buildSequencePreviewHTML(plan);
+
+    const oocPreview = document.getElementById('autopilot-ooc-preview');
+    if (oocPreview) oocPreview.innerHTML = buildOocPreviewHTML(plan);
+
+    const oocFields = document.getElementById('autopilot-ooc-fields');
+    if (oocFields) {
+      oocFields.classList.toggle('inactive', !state.generatedOocEnabled);
+    }
+  }
+
   function renderProgress(progress) {
+    const activeTarget = Math.max(1, state.runTargetTurns || state.targetTurns);
+    const endTurn = state.runStartTurn - 1 + activeTarget;
+    const counterText = state.runStartTurn > 1
+      ? `${state.completedTurns} / ${activeTarget} (${state.runStartTurn}~${endTurn}턴)`
+      : `${state.completedTurns} / ${activeTarget}`;
     return `
       <div class="status-card">
         <div class="status-line">
           <span class="status-text">${escapeHTML(state.status)}</span>
-          <span class="counter">${state.completedTurns} / ${state.targetTurns}</span>
+          <span class="counter">${escapeHTML(counterText)}</span>
         </div>
         <div class="progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${progress}">
           <span style="--progress: ${progress}%"></span>
@@ -791,13 +1546,26 @@
   }
 
   function renderIdleSettings(progress) {
+    const fixedMode = state.mode === MODE_FIXED;
+    const sequenceMode = state.mode === MODE_SEQUENCE;
     const generatedMode = state.mode === MODE_GENERATED;
     const generatedDisabled = generatedMode && !state.generatedReady;
+    const plan = getEffectiveTurnPlan();
+    const syncSequenceTurns = sequenceMode && state.sequenceOverflow === SEQ_OVERFLOW_SYNC;
+    const resumeInfo = getResumeInfo();
+    const showStatusCard = state.phase === 'completed'
+      || state.phase === 'stopped'
+      || (state.phase === 'error' && state.completedTurns > 0);
+
     return `
       <div class="tabs" role="tablist" aria-label="자동 진행 모드">
-        <button class="tab${generatedMode ? '' : ' active'}" type="button" role="tab"
-          aria-selected="${generatedMode ? 'false' : 'true'}" data-action="select-mode" data-mode="${MODE_FIXED}">
+        <button class="tab${fixedMode ? ' active' : ''}" type="button" role="tab"
+          aria-selected="${fixedMode ? 'true' : 'false'}" data-action="select-mode" data-mode="${MODE_FIXED}">
           고정 메시지
+        </button>
+        <button class="tab${sequenceMode ? ' active' : ''}" type="button" role="tab"
+          aria-selected="${sequenceMode ? 'true' : 'false'}" data-action="select-mode" data-mode="${MODE_SEQUENCE}">
+          순차 메시지
         </button>
         <button class="tab${generatedMode ? ' active' : ''}" type="button" role="tab"
           aria-selected="${generatedMode ? 'true' : 'false'}" data-action="select-mode" data-mode="${MODE_GENERATED}">
@@ -805,12 +1573,76 @@
         </button>
       </div>
 
-      ${generatedMode ? `
+      ${fixedMode ? `
+        <div class="field">
+          <label for="autopilot-message">
+            전송 메시지 (템플릿)
+            <span class="hint">{turn}/{total}/{left} 치환 지원</span>
+          </label>
+          <textarea id="autopilot-message" spellcheck="true" placeholder="예: (OOC: {total}턴이 되면 엔딩. 지금은 {turn}/{total}턴이다.)">${escapeHTML(state.message)}</textarea>
+          ${renderTokenBar('autopilot-message')}
+        </div>
+
+        <details class="settings-fold" ${state.fixedOverrides.trim() ? 'open' : ''}>
+          <summary>
+            <span class="settings-fold-copy">
+              <span class="settings-fold-title">특정 턴 별도 지시 (선택)</span>
+              <span class="settings-fold-description">예: 10: 추가 문구 · 20=: 교체 문구 · 15-19: 구간 · last: 마지막 턴</span>
+            </span>
+            <span class="settings-fold-chevron" aria-hidden="true">⌄</span>
+          </summary>
+          <div class="settings-fold-body">
+            <div class="field">
+              <label for="autopilot-fixed-overrides">
+                턴별 추가·교체 규칙
+                <span class="hint">: 추가 / =: 교체</span>
+              </label>
+              <textarea id="autopilot-fixed-overrides" spellcheck="true" placeholder="10: (OOC: 여기서 큰 사건을 발생시켜라.)&#10;15-19: (OOC: 클라이맥스를 향해 전개하라.)&#10;last=: (OOC: 마지막 {turn}/{total}턴이다. 엔딩으로 마무리하라.)">${escapeHTML(state.fixedOverrides)}</textarea>
+              ${renderTokenBar('autopilot-fixed-overrides')}
+            </div>
+          </div>
+        </details>
+
+        <div id="autopilot-fixed-preview" class="preview-box">${buildFixedPreviewHTML(plan)}</div>
+      ` : sequenceMode ? `
+        <div class="field-row">
+          <div class="field">
+            <label for="autopilot-sequence-delimiter">
+              구분 방식
+            </label>
+            <select id="autopilot-sequence-delimiter">
+              <option value="${SEQ_DELIMITER_DIVIDER}" ${state.sequenceDelimiter === SEQ_DELIMITER_DIVIDER ? 'selected' : ''}>--- 구분선 (여러 줄 지원)</option>
+              <option value="${SEQ_DELIMITER_LINE}" ${state.sequenceDelimiter === SEQ_DELIMITER_LINE ? 'selected' : ''}>줄바꿈 (1줄 = 1턴)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="autopilot-sequence-overflow">
+              턴 수 초과·동기화
+            </label>
+            <select id="autopilot-sequence-overflow">
+              <option value="${SEQ_OVERFLOW_SYNC}" ${state.sequenceOverflow === SEQ_OVERFLOW_SYNC ? 'selected' : ''}>메시지 수에 자동 맞춤</option>
+              <option value="${SEQ_OVERFLOW_REPEAT}" ${state.sequenceOverflow === SEQ_OVERFLOW_REPEAT ? 'selected' : ''}>마지막 메시지 반복</option>
+              <option value="${SEQ_OVERFLOW_LOOP}" ${state.sequenceOverflow === SEQ_OVERFLOW_LOOP ? 'selected' : ''}>처음부터 순환 (루프)</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="autopilot-sequence-text">
+            턴별 순차 메시지 목록
+            <span class="hint">각 항목도 {turn}/{total}/{left} 지원</span>
+          </label>
+          <textarea id="autopilot-sequence-text" spellcheck="true" placeholder="1턴에 보낼 내용&#10;---&#10;2턴에 보낼 내용&#10;---&#10;3턴에 보낼 내용">${escapeHTML(state.sequenceText)}</textarea>
+          ${renderTokenBar('autopilot-sequence-text')}
+        </div>
+
+        <div id="autopilot-sequence-preview" class="preview-box">${buildSequencePreviewHTML(plan)}</div>
+      ` : `
         <details class="settings-fold">
           <summary>
             <span class="settings-fold-copy">
               <span class="settings-fold-title">응답 생성 설정</span>
-              <span class="settings-fold-description">작성 지침 · 대화 컨텍스트 · 사용자 페르소나</span>
+              <span class="settings-fold-description">작성 지침({turn}/{total} 지원) · 대화 컨텍스트 · 사용자 페르소나</span>
             </span>
             <span class="settings-fold-chevron" aria-hidden="true">⌄</span>
           </summary>
@@ -818,9 +1650,10 @@
             <div class="field">
               <label for="autopilot-instructions">
                 작성 지침 프롬프트
-                <span class="hint">보조모델에 매 턴 적용</span>
+                <span class="hint">보조모델에 매 턴 적용 · {turn}/{total}/{left} 지원</span>
               </label>
               <textarea id="autopilot-instructions" spellcheck="true">${escapeHTML(state.instructions)}</textarea>
+              ${renderTokenBar('autopilot-instructions')}
             </div>
             <div class="field">
               <label for="autopilot-context-messages">
@@ -838,29 +1671,82 @@
             </label>
           </div>
         </details>
+
+        <details class="settings-fold" ${state.generatedOocEnabled ? 'open' : ''}>
+          <summary>
+            <span class="settings-fold-copy">
+              <span class="settings-fold-title">턴별 OOC 자동 부착 (선택)</span>
+              <span class="settings-fold-description">생성된 유저 메시지 앞·뒤에 {turn}/{total} OOC 및 특정 턴 지시 부착</span>
+            </span>
+            <span class="settings-fold-chevron" aria-hidden="true">⌄</span>
+          </summary>
+          <div class="settings-fold-body">
+            <label class="option-card" for="autopilot-generated-ooc-enabled">
+              <input id="autopilot-generated-ooc-enabled" type="checkbox" ${state.generatedOocEnabled ? 'checked' : ''}>
+              <span class="option-copy">
+                <span class="option-title">생성된 메시지에 턴별 OOC 자동 부착</span>
+                <span class="option-description">보조모델 응답에 아래 OOC 템플릿과 특정 턴 규칙을 자동으로 붙여 전송합니다.</span>
+              </span>
+            </label>
+            <div id="autopilot-ooc-fields" class="ooc-fields${state.generatedOocEnabled ? '' : ' inactive'}">
+              <div class="field">
+                <label for="autopilot-generated-ooc-position">
+                  부착 위치
+                </label>
+                <select id="autopilot-generated-ooc-position">
+                  <option value="${OOC_POSITION_SUFFIX}" ${state.generatedOocPosition === OOC_POSITION_SUFFIX ? 'selected' : ''}>생성 메시지 뒤에 붙이기 (기본)</option>
+                  <option value="${OOC_POSITION_PREFIX}" ${state.generatedOocPosition === OOC_POSITION_PREFIX ? 'selected' : ''}>생성 메시지 앞에 붙이기</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="autopilot-generated-ooc-template">
+                  기본 OOC 템플릿
+                  <span class="hint">비워두면 특정 턴 규칙만 동작</span>
+                </label>
+                <textarea id="autopilot-generated-ooc-template" spellcheck="true" placeholder="예: (OOC: {total}턴이 되면 엔딩. 지금은 {turn}/{total}턴이다.)">${escapeHTML(state.generatedOocTemplate)}</textarea>
+                ${renderTokenBar('autopilot-generated-ooc-template')}
+              </div>
+              <div class="field">
+                <label for="autopilot-generated-ooc-overrides">
+                  특정 턴 별도 OOC (선택)
+                  <span class="hint">: 추가 / =: 교체</span>
+                </label>
+                <textarea id="autopilot-generated-ooc-overrides" spellcheck="true" placeholder="10: (OOC: 중반부 전환점을 만들어라.)&#10;last=: (OOC: 마지막 {turn}/{total}턴! 엔딩으로 마무리하라.)">${escapeHTML(state.generatedOocOverrides)}</textarea>
+                ${renderTokenBar('autopilot-generated-ooc-overrides')}
+              </div>
+              <div id="autopilot-ooc-preview" class="preview-box">${buildOocPreviewHTML(plan)}</div>
+            </div>
+          </div>
+        </details>
+
         <div class="availability ${state.generatedReady ? 'good' : 'blocked'}">
           <span class="availability-icon">${state.generatedReady ? '✓' : '!'}</span>
           <span>${escapeHTML(state.generatedReady
             ? '마지막 실제 메시지가 캐릭터 응답입니다. AI 자동 응답을 시작할 수 있습니다.'
             : state.generatedBlockReason)}</span>
         </div>
-      ` : `
-        <div class="field">
-          <label for="autopilot-message">
-            전송 메시지
-            <span class="hint">매 턴 동일하게 전송</span>
-          </label>
-          <textarea id="autopilot-message" spellcheck="true">${escapeHTML(state.message)}</textarea>
-        </div>
       `}
 
-      <div class="field">
-        <label for="autopilot-turns">
-          자동 진행 턴 수
-          <span class="hint">${MIN_TURNS}–${MAX_TURNS}턴</span>
-        </label>
-        <input id="autopilot-turns" type="number" min="${MIN_TURNS}" max="${MAX_TURNS}" step="1" value="${state.targetTurns}">
+      <div class="field-row">
+        <div class="field">
+          <label for="autopilot-turns">
+            자동 진행 턴 수
+            <span id="autopilot-turns-hint" class="hint">${syncSequenceTurns ? '순차 메시지 수에 자동 맞춤' : `${MIN_TURNS}–${MAX_TURNS}턴`}</span>
+          </label>
+          <input id="autopilot-turns" type="number" min="${MIN_TURNS}" max="${MAX_TURNS}" step="1"
+            value="${syncSequenceTurns ? plan.targetTurns : state.targetTurns}" ${syncSequenceTurns ? 'disabled' : ''}>
+        </div>
+
+        <div class="field">
+          <label for="autopilot-start-turn">
+            시작 턴 번호
+            <span class="hint">${MIN_START_TURN}–${MAX_START_TURN} · 이어하기용</span>
+          </label>
+          <input id="autopilot-start-turn" type="number" min="${MIN_START_TURN}" max="${MAX_START_TURN}" step="1" value="${state.startTurn}">
+        </div>
       </div>
+
+      <div id="autopilot-turn-summary" class="turn-summary">${buildTurnSummaryHTML(plan)}</div>
 
       <div class="field">
         <label for="autopilot-retries">
@@ -873,30 +1759,111 @@
 
       <p class="notice">${generatedMode
         ? '각 턴마다 RisuAI의 보조모델이 최근 실제 대화와 마지막 캐릭터 응답을 바탕으로 사용자 메시지를 작성합니다. 첫 메시지만 있는 새 채팅에서는 시작할 수 없습니다.'
-        : '1턴은 메시지 1회 전송과 AI 응답의 전체 후처리 완료까지입니다. 오류 응답이나 응답 누락 시 설정한 횟수만큼 재시도한 뒤 중단됩니다.'}</p>
+        : sequenceMode
+          ? '등록한 순차 메시지를 시작 턴 번호에 맞춰 턴마다 차례대로 전송합니다. 각 항목 안에서도 {turn}, {total}, {left} 치환 변수를 사용할 수 있습니다.'
+          : '1턴은 메시지 1회 전송과 AI 응답의 전체 후처리 완료까지입니다. 오류 응답이나 응답 누락 시 설정한 횟수만큼 재시도한 뒤 중단됩니다.'}</p>
       ${state.error ? `<div class="error-box" role="alert">${escapeHTML(state.error)}</div>` : ''}
+      ${resumeInfo ? `
+        <div class="resume-banner">
+          <span>중단된 지점(<strong>${resumeInfo.nextStartTurn}~${resumeInfo.totalTurn}턴</strong>, 남은 ${resumeInfo.remainingTurns}턴)부터 이어서 설정할 수 있습니다.</span>
+          <button class="mini-button" type="button" data-action="apply-resume">이어하기 채우기</button>
+        </div>
+      ` : ''}
       <p class="notice">메인 모델은 RisuAI 내장 모델로 설정하세요. 메인 모델에 프로바이더 플러그인을 사용하면 RisuAI의 자동 전송 제한으로 진행되지 않을 수 있습니다.</p>
       ${generatedMode ? '<p class="notice">사용자 메시지를 작성하는 기타 보조모델(otherAx)은 RisuAI 표준 프로바이더 플러그인을 지원합니다.</p>' : ''}
-      ${state.phase === 'completed' || state.phase === 'stopped' ? renderProgress(progress) : ''}
+      ${showStatusCard ? renderProgress(progress) : ''}
       <div class="actions">
         <button class="button primary" type="button" data-action="start" ${generatedDisabled ? 'disabled' : ''}>
-          ${generatedMode ? 'AI 자동 응답 시작' : '자동 진행 시작'}
+          ${generatedMode ? 'AI 자동 응답 시작' : sequenceMode ? '순차 진행 시작' : '자동 진행 시작'}
         </button>
         <button class="button secondary" type="button" data-action="close">취소</button>
       </div>
     `;
   }
 
+  function renderGuide() {
+    return `
+      <div class="guide" id="autopilot-guide" role="region" aria-label="Autopilot 사용 가이드">
+        <p class="guide-intro">Autopilot의 3가지 모드와 턴별 치환·별도 지시·이어하기 기능을 한눈에 볼 수 있는 간단 가이드입니다.</p>
+
+        <section class="guide-card">
+          <h2>1. 자동 진행 모드 선택</h2>
+          <ul class="guide-list">
+            <li><strong>고정 메시지</strong>: 기본 템플릿을 매 턴 보냅니다. <code>{turn}</code> 치환과 특정 턴 별도 지시를 함께 쓸 수 있습니다.</li>
+            <li><strong>순차 메시지</strong>: 1턴·2턴·3턴에 각기 다른 내용을 미리 적어 차례대로 보냅니다.</li>
+            <li><strong>AI 자동 응답</strong>: 보조모델이 대화를 보고 유저 메시지를 작성합니다. 작성 지침 치환과 <strong>턴별 OOC 자동 부착</strong>을 지원합니다.</li>
+          </ul>
+        </section>
+
+        <section class="guide-card">
+          <h2>2. 치환 변수 (모든 모드 공용)</h2>
+          <ul class="guide-list">
+            <li><code>{turn}</code> 현재 턴 번호 · <code>{total}</code> 전체 턴 · <code>{left}</code> 남은 턴</li>
+            <li><code>{step}</code> / <code>{steps}</code> 이번 실행 내 몇 번째 단계인지 / 실행 턴 수</li>
+          </ul>
+          <pre class="guide-example">(OOC: {total}턴이 되면 엔딩. 지금은 {turn}/{total}턴이다.)
+→ 1턴: (OOC: 20턴이 되면 엔딩. 지금은 1/20턴이다.)
+→ 2턴: (OOC: 20턴이 되면 엔딩. 지금은 2/20턴이다.)</pre>
+          <p class="guide-tip">RisuAI CBS 매크로(<code>{{user}}</code>, <code>{{char}}</code>, <code>{{turn}}</code> 등)는 건드리지 않고 그대로 유지됩니다.</p>
+        </section>
+
+        <section class="guide-card">
+          <h2>3. 특정 턴 별도 지시 문법</h2>
+          <ul class="guide-list">
+            <li><strong>추가 (<code>:</code>)</strong>: 기본 문구 아래에 줄바꿈으로 덧붙입니다.</li>
+            <li><strong>교체 (<code>=:</code> 또는 <code>=&gt;</code>)</strong>: 해당 턴의 기본 문구를 완전히 바꿉니다.</li>
+            <li>단일(<code>10:</code>), 범위(<code>15-19:</code> / <code>15~19:</code>), 복수(<code>5, 10:</code>), 마지막 턴(<code>last:</code> / <code>마지막:</code>)을 지원합니다.</li>
+          </ul>
+          <pre class="guide-example">10: (OOC: 중반부 큰 사건을 발생시켜라.)
+15-19: (OOC: 클라이맥스를 향해 전개하라.)
+last=: (OOC: 마지막 {turn}/{total}턴! 엔딩으로 마무리하라.)</pre>
+          <p class="guide-tip">AI 자동 응답의 턴별 OOC에서도 기본 OOC를 비워 두고 <code>20: ...</code>만 적으면 해당 턴에만 OOC가 붙습니다.</p>
+        </section>
+
+        <section class="guide-card">
+          <h2>4. 순차 메시지 구분 &amp; 턴 수 처리</h2>
+          <ul class="guide-list">
+            <li><strong>--- 구분선</strong>: 단독 <code>---</code> 줄로 턴을 나눕니다. 한 턴에 여러 줄을 쓸 수 있습니다.</li>
+            <li><strong>줄바꿈</strong>: 1줄을 1턴으로 인식하며 빈 줄은 자동으로 건너뜁니다.</li>
+            <li><strong>자동 맞춤</strong>은 등록된 메시지 수에 턴 수를 맞추고, <strong>마지막 반복 / 순환</strong>은 지정한 턴 수만큼 이어서 보냅니다.</li>
+          </ul>
+          <pre class="guide-example">1턴에 보낼 내용
+---
+2턴에 보낼 내용 ({turn}/{total})
+---
+3턴 엔딩 지시</pre>
+        </section>
+
+        <section class="guide-card">
+          <h2>5. 시작 턴 번호 &amp; 중단 이어하기</h2>
+          <ul class="guide-list">
+            <li>20턴 중 7턴에서 멈췄다면 <strong>시작 턴 번호 = 8</strong>, <strong>자동 진행 턴 수 = 13</strong>으로 두면 <code>8/20</code>~<code>20/20</code>으로 이어집니다.</li>
+            <li>순차 모드에서도 시작 턴 번호에 해당하는 항목(8번째 메시지)부터 이어서 전송합니다.</li>
+            <li>중단·오류 시 나타나는 <strong>이어하기 채우기</strong> 버튼을 누르면 남은 턴 값이 자동으로 채워집니다.</li>
+          </ul>
+        </section>
+      </div>
+    `;
+  }
+
   function render() {
     installStyle();
-    const progress = state.targetTurns > 0
-      ? Math.min(100, Math.round((state.completedTurns / state.targetTurns) * 100))
+    const activeTarget = state.running || state.phase === 'completed' || state.phase === 'stopped' || state.phase === 'error'
+      ? Math.max(1, state.runTargetTurns || state.targetTurns)
+      : Math.max(1, getEffectiveTurnPlan().targetTurns);
+    const progress = activeTarget > 0
+      ? Math.min(100, Math.round((state.completedTurns / activeTarget) * 100))
       : 0;
     const runningClass = state.running ? ' running' : '';
     const characterName = state.activeCharacterName || '현재 캐릭터';
     const chatName = state.activeChatName || '현재 채팅';
     const generatedMode = state.mode === MODE_GENERATED;
-    const displayedMessage = generatedMode ? state.generatedMessage : state.message;
+    const turnCtx = state.currentTurnContext;
+    const displayedMessage = state.currentOutgoingMessage
+      || (generatedMode ? state.generatedMessage : '');
+    const messageCardLabel = turnCtx
+      ? `${generatedMode ? '생성된 전송 메시지' : '현재 턴 전송 메시지'} (${turnCtx.turn}/${turnCtx.total}턴)`
+      : (generatedMode ? '최근 생성된 전송 메시지' : '전송 메시지');
 
     document.body.innerHTML = `
       <main class="app${runningClass}">
@@ -904,41 +1871,50 @@
           <header class="header">
             <div>
               <p class="eyebrow">RisuAI Plugin</p>
-              <h1>Autopilot</h1>
+              <h1>${state.showGuide ? 'Autopilot 가이드' : 'Autopilot'}</h1>
             </div>
-            <button class="icon-button" type="button" data-action="close" aria-label="화면 닫기">✕</button>
+            <div class="header-actions">
+              <button class="icon-button${state.showGuide ? ' active' : ''}" type="button"
+                data-action="toggle-guide"
+                aria-label="${state.showGuide ? '가이드 닫기' : '사용 가이드 열기'}"
+                aria-pressed="${state.showGuide ? 'true' : 'false'}"
+                title="${state.showGuide ? '이전 화면으로 돌아가기' : '사용 가이드'}">?</button>
+              <button class="icon-button" type="button" data-action="close" aria-label="화면 닫기" title="닫기">✕</button>
+            </div>
           </header>
           <div class="content">
-            <div class="phase-row">
-              <div class="phase-badge"><span class="dot"></span>${escapeHTML(phaseLabel())}</div>
-              ${state.running ? `<div class="mode-badge">${generatedMode ? 'AI 자동 응답' : '고정 메시지'}</div>` : ''}
-            </div>
+            ${state.showGuide ? renderGuide() : `
+              <div class="phase-row">
+                <div class="phase-badge"><span class="dot"></span>${escapeHTML(phaseLabel())}</div>
+                ${state.running ? `<div class="mode-badge">${escapeHTML(modeLabel(state.mode))}</div>` : ''}
+              </div>
 
-            <div class="context">
-              <div class="context-card">
-                <span class="label">캐릭터</span>
-                <span class="context-value">${escapeHTML(characterName)}</span>
+              <div class="context">
+                <div class="context-card">
+                  <span class="label">캐릭터</span>
+                  <span class="context-value">${escapeHTML(characterName)}</span>
+                </div>
+                <div class="context-card">
+                  <span class="label">채팅</span>
+                  <span class="context-value">${escapeHTML(chatName)}</span>
+                </div>
               </div>
-              <div class="context-card">
-                <span class="label">채팅</span>
-                <span class="context-value">${escapeHTML(chatName)}</span>
-              </div>
-            </div>
 
-            ${state.running ? `
-              <div class="message-card">
-                <span class="label">${generatedMode ? '최근 생성된 전송 메시지' : '전송 메시지'}</span>
-                <code>${escapeHTML(displayedMessage || '보조모델 응답을 생성하는 중입니다.')}</code>
-              </div>
-              ${renderProgress(progress)}
-              <p class="notice">중지를 눌러도 진행 중인 보조모델 또는 메인모델 호출은 강제로 취소하지 않습니다. 현재 호출이 끝난 뒤 다음 전송을 막습니다.</p>
-              <div class="actions">
-                <button class="button danger" type="button" data-action="stop" ${state.stopRequested ? 'disabled' : ''}>
-                  ${state.stopRequested ? '중지 대기 중' : '자동 진행 중지'}
-                </button>
-                <button class="button secondary" type="button" data-action="close">채팅 보기</button>
-              </div>
-            ` : renderIdleSettings(progress)}
+              ${state.running ? `
+                <div class="message-card">
+                  <span class="label">${escapeHTML(messageCardLabel)}</span>
+                  <code>${escapeHTML(displayedMessage || (generatedMode ? '보조모델 응답을 생성하는 중입니다.' : '전송 메시지를 준비하는 중입니다.'))}</code>
+                </div>
+                ${renderProgress(progress)}
+                <p class="notice">중지를 눌러도 진행 중인 보조모델 또는 메인모델 호출은 강제로 취소하지 않습니다. 현재 호출이 끝난 뒤 다음 전송을 막습니다.</p>
+                <div class="actions">
+                  <button class="button danger" type="button" data-action="stop" ${state.stopRequested ? 'disabled' : ''}>
+                    ${state.stopRequested ? '중지 대기 중' : '자동 진행 중지'}
+                  </button>
+                  <button class="button secondary" type="button" data-action="close">채팅 보기</button>
+                </div>
+              ` : renderIdleSettings(progress)}
+            `}
           </div>
         </section>
       </main>
@@ -1001,6 +1977,7 @@
     const permissionGranted = await requestSendChatPermissionBeforeUI();
     if (!permissionGranted) return;
     if (!state.running) await refreshContext();
+    state.showGuide = false;
     state.panelPosition = null;
     dragSession = null;
     render();
@@ -1052,7 +2029,10 @@
     state.running = false;
     state.stopRequested = false;
     state.phase = 'completed';
-    state.status = `${state.targetTurns}턴 자동 진행을 완료했습니다.`;
+    const endTurn = state.runStartTurn - 1 + state.runTargetTurns;
+    state.status = state.runStartTurn > 1
+      ? `${state.runStartTurn}~${endTurn}턴(${state.runTargetTurns}턴) 자동 진행을 완료했습니다.`
+      : `${state.runTargetTurns}턴 자동 진행을 완료했습니다.`;
     render();
   }
 
@@ -1096,7 +2076,7 @@
     };
   }
 
-  function buildGenerationMessages(chat, source) {
+  function buildGenerationMessages(chat, source, turnCtx) {
     const recentMessages = messagesOf(chat)
       .map((message, index) => ({ message, index }))
       .filter(({ message, index }) => index <= source.index && isRelevantConversationMessage(message))
@@ -1109,7 +2089,10 @@
         content: String(message?.data || ''),
       }));
 
-    const instructions = state.instructions.trim() || DEFAULT_INSTRUCTIONS;
+    const rawInstructions = state.instructions.trim() || DEFAULT_INSTRUCTIONS;
+    const instructions = turnCtx
+      ? resolveTurnTemplate(rawInstructions, turnCtx)
+      : rawInstructions;
     const personaInformation = state.includePersona && state.personaContext
       ? [
         'The <persona_json> below is the user\'s persona.',
@@ -1201,9 +2184,9 @@
     return text;
   }
 
-  async function generateNextUserMessage(chat, source) {
+  async function generateNextUserMessage(chat, source, turnCtx) {
     const result = await api.runLLMModel({
-      messages: buildGenerationMessages(chat, source),
+      messages: buildGenerationMessages(chat, source, turnCtx),
       mode: 'otherAx',
       allowPlugins: true,
     });
@@ -1271,13 +2254,23 @@
     }
   }
 
-  async function runAutopilot(token) {
-    while (state.completedTurns < state.targetTurns) {
+  async function runAutopilot(token, sequenceItems = []) {
+    while (state.completedTurns < state.runTargetTurns) {
       if (token !== state.sessionToken) return;
       if (state.stopRequested) {
         finishStopped();
         return;
       }
+
+      const turnCtx = buildTurnContext(
+        state.completedTurns,
+        state.runStartTurn,
+        state.runTargetTurns,
+      );
+      state.currentTurnContext = turnCtx;
+      const turnLabel = state.runStartTurn > 1
+        ? `${turnCtx.turn}/${turnCtx.total}턴 (${turnCtx.step}/${turnCtx.steps}단계)`
+        : `${turnCtx.turn}/${turnCtx.total}턴`;
 
       let activeChatMatches;
       try {
@@ -1306,7 +2299,7 @@
         return;
       }
 
-      let outgoingMessage = state.message;
+      let outgoingMessage = '';
       if (state.mode === MODE_GENERATED) {
         const source = updateGeneratedEligibility(beforeChat);
         if (!source.ok) {
@@ -1316,13 +2309,13 @@
 
         const signatureBeforeGeneration = conversationSignature(beforeChat);
         state.phase = 'generating';
-        state.status = `${state.completedTurns + 1}번째 사용자 메시지를 보조모델로 생성하는 중입니다.`;
+        state.status = `${turnLabel} 사용자 메시지를 보조모델로 생성하는 중입니다.`;
         state.error = '';
         render();
 
         try {
           outgoingMessage = await withRetries(token, '보조모델',
-            () => generateNextUserMessage(beforeChat, source),
+            () => generateNextUserMessage(beforeChat, source, turnCtx),
             async () => {
               const current = await api.getChatFromIndex(state.activeCharacterIndex, state.activeChatIndex);
               if (!current || conversationSignature(current) !== signatureBeforeGeneration) {
@@ -1385,13 +2378,18 @@
         }
 
         beforeChat = latestChat;
+        outgoingMessage = attachGeneratedOoc(outgoingMessage, turnCtx);
         state.generatedMessage = outgoingMessage;
+      } else {
+        outgoingMessage = resolveOutgoingForNonGenerated(turnCtx, sequenceItems);
       }
 
       if (!String(outgoingMessage || '').trim()) {
-        await stopWithError('전송할 사용자 메시지가 비어 있습니다.');
+        await stopWithError(`${turnCtx.turn}턴에 전송할 사용자 메시지가 비어 있습니다.`);
         return;
       }
+
+      state.currentOutgoingMessage = outgoingMessage;
 
       let afterChat;
       try {
@@ -1399,7 +2397,7 @@
           const before = snapshotChat(beforeChat);
           const startedAt = Date.now();
           state.phase = 'sending';
-          state.status = (state.completedTurns + 1) + '번째 메시지를 전송하고 전체 후처리를 기다리는 중입니다.';
+          state.status = `${turnLabel} 메시지를 전송하고 전체 후처리를 기다리는 중입니다.`;
           render();
           let sendResult;
           try {
@@ -1438,13 +2436,13 @@
         finishStopped();
         return;
       }
-      if (state.completedTurns >= state.targetTurns) {
+      if (state.completedTurns >= state.runTargetTurns) {
         finishCompleted();
         return;
       }
 
       state.phase = 'cooldown';
-      state.status = `${state.completedTurns}턴 완료. 다음 전송을 준비하는 중입니다.`;
+      state.status = `${turnLabel} 완료. 다음 전송을 준비하는 중입니다.`;
       render();
       const shouldContinue = await waitForCooldown(token);
       if (!shouldContinue) {
@@ -1479,14 +2477,74 @@
       );
       return;
     }
-    if (state.mode === MODE_FIXED && !state.message.trim()) {
-      showIdleError('전송 메시지를 입력해 주세요.', '빈 메시지는 자동 전송할 수 없습니다.');
-      return;
-    }
 
     state.targetTurns = clampTurnCount(state.targetTurns);
+    state.startTurn = clampStartTurn(state.startTurn);
+    const plan = getEffectiveTurnPlan();
+
+    if (state.mode === MODE_FIXED) {
+      const parsedOverrides = parseTurnOverrides(state.fixedOverrides);
+      if (parsedOverrides.invalidLines.length > 0) {
+        const first = parsedOverrides.invalidLines[0];
+        showIdleError(
+          '특정 턴 별도 지시 형식을 확인해 주세요.',
+          `${first.lineNumber}번째 줄을 해석할 수 없습니다: "${first.text}"\n형식 예시: 10: 추가 문구 / 20=: 교체 문구 / last: 마지막 턴 문구`,
+        );
+        return;
+      }
+      for (let stepIndex = 0; stepIndex < plan.targetTurns; stepIndex += 1) {
+        const ctx = buildTurnContext(stepIndex, plan.startTurn, plan.targetTurns);
+        if (!resolveOutgoingForNonGenerated(ctx, []).trim()) {
+          showIdleError(
+            '전송 메시지를 입력해 주세요.',
+            `${ctx.turn}턴의 전송 메시지가 비어 있습니다. 기본 메시지 또는 해당 턴 지시를 채워 주세요.`,
+          );
+          return;
+        }
+      }
+    } else if (state.mode === MODE_SEQUENCE) {
+      if (plan.sequenceItems.length === 0) {
+        showIdleError(
+          '순차 메시지를 입력해 주세요.',
+          '전송할 순차 메시지가 1개도 없습니다. 구분 방식에 맞게 턴별 메시지를 입력해 주세요.',
+        );
+        return;
+      }
+      if (plan.startOutOfRange || plan.targetTurns <= 0) {
+        showIdleError(
+          '시작 턴 번호를 확인해 주세요.',
+          `시작 턴 번호(${plan.startTurn})가 등록된 순차 메시지 수(${plan.sequenceItems.length}개)보다 큽니다.`,
+        );
+        return;
+      }
+      for (let stepIndex = 0; stepIndex < plan.targetTurns; stepIndex += 1) {
+        const ctx = buildTurnContext(stepIndex, plan.startTurn, plan.targetTurns);
+        if (!resolveOutgoingForNonGenerated(ctx, plan.sequenceItems).trim()) {
+          showIdleError(
+            '순차 메시지를 확인해 주세요.',
+            `${ctx.turn}턴의 전송 메시지가 비어 있습니다.`,
+          );
+          return;
+        }
+      }
+    } else if (state.mode === MODE_GENERATED && state.generatedOocEnabled) {
+      const parsedOocOverrides = parseTurnOverrides(state.generatedOocOverrides);
+      if (parsedOocOverrides.invalidLines.length > 0) {
+        const first = parsedOocOverrides.invalidLines[0];
+        showIdleError(
+          '턴별 별도 OOC 형식을 확인해 주세요.',
+          `${first.lineNumber}번째 줄을 해석할 수 없습니다: "${first.text}"\n형식 예시: 10: 추가 OOC / last=: 마지막 턴 교체 OOC`,
+        );
+        return;
+      }
+    }
+
+    state.runStartTurn = plan.startTurn;
+    state.runTargetTurns = plan.targetTurns;
     state.completedTurns = 0;
     state.generatedMessage = '';
+    state.currentOutgoingMessage = '';
+    state.currentTurnContext = buildTurnContext(0, plan.startTurn, plan.targetTurns);
     state.personaContext = null;
     state.error = '';
     state.sessionToken += 1;
@@ -1555,7 +2613,7 @@
       ? '첫 사용자 메시지를 보조모델로 생성합니다.'
       : '자동 진행을 시작합니다.';
     render();
-    void runAutopilot(token).catch(async (error) => {
+    void runAutopilot(token, plan.sequenceItems).catch(async (error) => {
       if (token !== state.sessionToken) return;
       await stopWithError('예상하지 못한 오류로 자동 진행이 중단되었습니다.', errorMessage(error));
     });
@@ -1572,11 +2630,79 @@
   function selectMode(mode) {
     if (state.running) return;
     syncFormStateFromDOM();
-    state.mode = mode === MODE_GENERATED ? MODE_GENERATED : MODE_FIXED;
+    state.mode = normalizeMode(mode);
     state.phase = 'idle';
     state.status = '자동 진행 모드와 턴 수를 설정해 주세요.';
     state.error = '';
+    render();
+    scheduleSettingsSave(false);
+  }
+
+  function applyResume() {
+    if (state.running) return;
+    const resume = getResumeInfo();
+    if (!resume) return;
+    syncFormStateFromDOM();
+    state.startTurn = resume.nextStartTurn;
+    if (!(state.mode === MODE_SEQUENCE && state.sequenceOverflow === SEQ_OVERFLOW_SYNC)) {
+      state.targetTurns = clampTurnCount(resume.remainingTurns);
+    }
+    state.phase = 'idle';
+    state.error = '';
+    state.status = `${resume.nextStartTurn}턴부터 남은 ${resume.remainingTurns}턴을 이어서 진행하도록 채웠습니다.`;
+    render();
+    scheduleSettingsSave(false);
+  }
+
+  function resetStartTurn() {
+    if (state.running) return;
+    syncFormStateFromDOM();
+    state.startTurn = DEFAULT_START_TURN;
+    const startTurnInput = document.getElementById('autopilot-start-turn');
+    if (startTurnInput) startTurnInput.value = String(DEFAULT_START_TURN);
+    updateLivePreviews();
+    scheduleSettingsSave(false);
+  }
+
+  function insertTokenIntoField(targetId, token) {
+    if (state.running || !targetId || !token) return;
+    const field = document.getElementById(targetId);
+    if (!field || typeof field.value !== 'string') return;
+    const value = field.value;
+    const start = typeof field.selectionStart === 'number' ? field.selectionStart : value.length;
+    const end = typeof field.selectionEnd === 'number' ? field.selectionEnd : value.length;
+    field.value = `${value.slice(0, start)}${token}${value.slice(end)}`;
+    const caret = start + token.length;
+    field.focus();
+    try { field.setSelectionRange(caret, caret); } catch (error) {}
     scheduleSettingsSave();
+    updateLivePreviews();
+  }
+
+  const FORM_FIELD_IDS = new Set([
+    'autopilot-turns',
+    'autopilot-start-turn',
+    'autopilot-retries',
+    'autopilot-message',
+    'autopilot-fixed-overrides',
+    'autopilot-sequence-text',
+    'autopilot-sequence-delimiter',
+    'autopilot-sequence-overflow',
+    'autopilot-instructions',
+    'autopilot-context-messages',
+    'autopilot-include-persona',
+    'autopilot-generated-ooc-enabled',
+    'autopilot-generated-ooc-position',
+    'autopilot-generated-ooc-template',
+    'autopilot-generated-ooc-overrides',
+  ]);
+
+  function toggleGuide() {
+    if (!state.running && !state.showGuide) {
+      syncFormStateFromDOM();
+      scheduleSettingsSave(false);
+    }
+    state.showGuide = !state.showGuide;
     render();
   }
 
@@ -1589,9 +2715,15 @@
       if (!target) return;
       const action = target.dataset.action;
       if (action === 'close') await closeUI();
+      else if (action === 'toggle-guide') toggleGuide();
       else if (action === 'start') await startAutopilot();
       else if (action === 'stop') requestStop();
       else if (action === 'select-mode') selectMode(target.dataset.mode);
+      else if (action === 'apply-resume') applyResume();
+      else if (action === 'reset-start-turn') resetStartTurn();
+      else if (action === 'insert-token') {
+        insertTokenIntoField(target.dataset.target, target.dataset.token);
+      }
     });
 
     document.body.addEventListener('pointerdown', startPanelDrag);
@@ -1601,39 +2733,34 @@
     window.addEventListener('resize', applyPanelPosition);
 
     document.body.addEventListener('input', (event) => {
-      if (![
-        'autopilot-turns',
-        'autopilot-retries',
-        'autopilot-message',
-        'autopilot-instructions',
-        'autopilot-context-messages',
-        'autopilot-include-persona',
-      ].includes(event.target.id)) return;
+      if (!FORM_FIELD_IDS.has(event.target.id)) return;
       scheduleSettingsSave();
+      updateLivePreviews();
     });
 
     document.body.addEventListener('change', (event) => {
-      if (event.target.id === 'autopilot-turns') {
+      if (event.target.id === 'autopilot-turns' && !event.target.disabled) {
         event.target.value = String(clampTurnCount(event.target.value));
+      } else if (event.target.id === 'autopilot-start-turn') {
+        event.target.value = String(clampStartTurn(event.target.value));
       } else if (event.target.id === 'autopilot-retries') {
         event.target.value = String(clampRetryCount(event.target.value));
       } else if (event.target.id === 'autopilot-context-messages') {
         event.target.value = String(clampContextMessageCount(event.target.value));
       }
-      if ([
-        'autopilot-turns',
-        'autopilot-retries',
-        'autopilot-message',
-        'autopilot-instructions',
-        'autopilot-context-messages',
-        'autopilot-include-persona',
-      ].includes(event.target.id)) scheduleSettingsSave();
+      if (FORM_FIELD_IDS.has(event.target.id)) {
+        scheduleSettingsSave();
+        updateLivePreviews();
+      }
     });
 
     document.addEventListener('keydown', async (event) => {
-      if (event.key === 'Escape') await closeUI();
-      if (event.key === 'Enter' && !state.running
-        && ['autopilot-turns', 'autopilot-context-messages', 'autopilot-retries'].includes(event.target.id)) {
+      if (event.key === 'Escape') {
+        if (state.showGuide) toggleGuide();
+        else await closeUI();
+      }
+      if (event.key === 'Enter' && !state.running && !state.showGuide
+        && ['autopilot-turns', 'autopilot-start-turn', 'autopilot-context-messages', 'autopilot-retries'].includes(event.target.id)) {
         event.preventDefault();
         await startAutopilot();
       }
